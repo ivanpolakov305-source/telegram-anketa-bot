@@ -1,19 +1,23 @@
 
 import asyncio
 import os
-import uuid
-from html import escape
+import html
+import aiosqlite
 
-import asyncpg
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, Router, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
-from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     Message,
     CallbackQuery,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
@@ -24,702 +28,627 @@ from aiogram.exceptions import TelegramBadRequest
 # НАСТРОЙКИ
 # =========================
 
-TOKEN = os.getenv("BOT_TOKEN")
-DATABASE_URL = os.getenv("DATABASE_URL")
-
+TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {
     int(x.strip())
-    for x in os.getenv("ADMIN_IDS", "1538418594").split(",")
+    for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip()
 }
 
-COOLDOWN_SECONDS = 300
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+COOLDOWN_MINUTES = 5
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
 
-if not DATABASE_URL:
-    raise RuntimeError("Не задан DATABASE_URL. Подключите PostgreSQL в Railway.")
+if not ADMIN_IDS:
+    raise RuntimeError("Не задан ADMIN_IDS")
 
-bot = Bot(token=TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
 
-db = None
+bot = Bot(
+    TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+)
+
+dp = Dispatcher()
+router = Router()
+dp.include_router(router)
 
 
 # =========================
-# СОСТОЯНИЯ
+# СОСТОЯНИЯ АНКЕТЫ
 # =========================
 
-class Form(StatesGroup):
-    photo = State()
-    static = State()
-    server = State()
+class ApplicationForm(StatesGroup):
+    waiting_media = State()
+    waiting_static = State()
+    waiting_server = State()
 
 
 class RejectForm(StatesGroup):
-    reason = State()
+    waiting_reason = State()
 
 
 # =========================
 # КЛАВИАТУРЫ
 # =========================
 
-def main_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="📝 Подать заявку",
-                callback_data="new_application"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📋 Мои заявки",
-                callback_data="my_applications"
-            )
-        ]
-    ])
-
-
-def cancel_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="❌ Отменить",
-                callback_data="cancel_form"
-            )
-        ]
-    ])
+main_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📝 Подать заявку")],
+        [KeyboardButton(text="📄 Мои заявки")],
+        [KeyboardButton(text="❌ Отмена")],
+    ],
+    resize_keyboard=True
+)
 
 
 def admin_keyboard(app_id):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="✅ Выдать",
-                callback_data=f"approve:{app_id}"
-            ),
-            InlineKeyboardButton(
-                text="❌ Отказать",
-                callback_data=f"reject:{app_id}"
-            )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Выдать",
+                    callback_data=f"approve:{app_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отказать",
+                    callback_data=f"reject:{app_id}"
+                )
+            ]
         ]
-    ])
-
-
-def progress(step):
-    bars = ["▫️", "▫️", "▫️"]
-
-    for i in range(step):
-        bars[i] = "🟦"
-
-    return " ".join(bars)
+    )
 
 
 # =========================
-# БАЗА ДАННЫХ
+# БАЗА SQLITE
 # =========================
 
 async def init_db():
-    global db
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
-    db = await asyncpg.create_pool(DATABASE_URL)
-
-    async with db.acquire() as conn:
-        await conn.execute("""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS applications (
-                id TEXT PRIMARY KEY,
-                user_id BIGINT NOT NULL,
-                username TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                media_id TEXT NOT NULL,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
                 static TEXT NOT NULL,
                 server TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                media_id TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
-                reason TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                reject_reason TEXT,
+                created_at TEXT NOT NULL
             )
         """)
 
-        await conn.execute("""
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS cooldowns (
+                user_id INTEGER PRIMARY KEY,
+                until_time TEXT NOT NULL
+            )
+        """)
+
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS admin_messages (
-                id BIGSERIAL PRIMARY KEY,
-                app_id TEXT NOT NULL REFERENCES applications(id)
-                    ON DELETE CASCADE,
-                admin_id BIGINT NOT NULL,
-                message_id BIGINT NOT NULL
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id INTEGER NOT NULL,
+                admin_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL
             )
         """)
 
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_cooldowns (
-                user_id BIGINT PRIMARY KEY,
-                until_time TIMESTAMPTZ NOT NULL
-            )
-        """)
+        await db.commit()
 
-    print("PostgreSQL подключена")
+    print("SQLite подключена")
+
+
+async def get_db():
+    return await aiosqlite.connect(DB_PATH)
 
 
 async def get_cooldown(user_id):
-    async with db.acquire() as conn:
-        row = await conn.fetchrow("""
-            SELECT EXTRACT(
-                EPOCH FROM (until_time - NOW())
-            ) AS remaining
-            FROM user_cooldowns
-            WHERE user_id = $1
-        """, user_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT until_time FROM cooldowns WHERE user_id = ?",
+            (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
 
     if not row:
-        return 0
+        return None
 
-    return max(0, int(row["remaining"] or 0))
+    until = datetime.fromisoformat(row[0])
+    now = datetime.now(timezone.utc)
+
+    if until <= now:
+        return None
+
+    return until
 
 
 async def set_cooldown(user_id):
-    async with db.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO user_cooldowns (user_id, until_time)
-            VALUES ($1, NOW() + INTERVAL '5 minutes')
-            ON CONFLICT (user_id)
-            DO UPDATE SET until_time = EXCLUDED.until_time
-        """, user_id)
+    until = datetime.now(timezone.utc) + timedelta(
+        minutes=COOLDOWN_MINUTES
+    )
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT OR REPLACE INTO cooldowns
+            (user_id, until_time)
+            VALUES (?, ?)
+        """, (user_id, until.isoformat()))
+
+        await db.commit()
 
 
 async def remove_cooldown(user_id):
-    async with db.acquire() as conn:
-        await conn.execute("""
-            DELETE FROM user_cooldowns
-            WHERE user_id = $1
-        """, user_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM cooldowns WHERE user_id = ?",
+            (user_id,)
+        )
+        await db.commit()
 
 
-async def get_application(app_id):
-    async with db.acquire() as conn:
-        return await conn.fetchrow("""
-            SELECT * FROM applications
-            WHERE id = $1
-        """, app_id)
+# =========================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# =========================
 
-
-async def update_admin_messages(app_id, status_text):
-    app = await get_application(app_id)
-
-    if not app:
-        return
-
-    caption = (
-        "📩 <b>ЗАЯВКА</b>\n\n"
-        f"🆔 Номер: <code>{escape(app['id'])}</code>\n"
-        f"👤 Пользователь: {escape(app['username'])}\n"
-        f"🔢 Статик: <code>{escape(app['static'])}</code>\n"
-        f"🎮 Сервер: {escape(app['server'])}\n\n"
-        f"{status_text}"
+def format_time(until):
+    seconds = max(
+        0,
+        int((until - datetime.now(timezone.utc)).total_seconds())
     )
+    minutes = (seconds + 59) // 60
+    return f"{minutes} мин."
 
-    async with db.acquire() as conn:
-        rows = await conn.fetch("""
+
+async def update_admin_messages(app_id, caption):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
             SELECT admin_id, message_id
             FROM admin_messages
-            WHERE app_id = $1
-        """, app_id)
+            WHERE app_id = ?
+        """, (app_id,)) as cursor:
+            rows = await cursor.fetchall()
 
-    for row in rows:
+    for admin_id, message_id in rows:
         try:
             await bot.edit_message_caption(
-                chat_id=row["admin_id"],
-                message_id=row["message_id"],
+                chat_id=admin_id,
+                message_id=message_id,
                 caption=caption,
-                parse_mode="HTML",
                 reply_markup=None
             )
         except TelegramBadRequest:
             pass
-        except Exception as error:
-            print("Ошибка обновления сообщения:", error)
+        except Exception as e:
+            print("Ошибка обновления сообщения:", e)
+
+
+async def get_application(app_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT id, user_id, username, static, server,
+                   media_type, media_id, status, reject_reason
+            FROM applications
+            WHERE id = ?
+        """, (app_id,)) as cursor:
+            return await cursor.fetchone()
+
+
+def application_caption(app):
+    (
+        app_id, user_id, username, static, server,
+        media_type, media_id, status, reason
+    ) = app
+
+    username_text = (
+        "@" + html.escape(username)
+        if username else "не указан"
+    )
+
+    caption = (
+        f"📨 <b>Заявка №{app_id}</b>\n\n"
+        f"🔢 Статик: <code>{html.escape(static)}</code>\n"
+        f"🌐 Сервер: {html.escape(server)}\n"
+        f"👤 Пользователь: {username_text}\n"
+        f"📌 Статус: {html.escape(status)}"
+    )
+
+    if reason:
+        caption += f"\n\n📝 Причина отказа: {html.escape(reason)}"
+
+    return caption
 
 
 # =========================
-# СТАРТ
+# СТАРТ И МЕНЮ
 # =========================
 
-@dp.message(CommandStart())
+@router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "🎟 <b>PROMO BOT</b>\n\n"
-        "Здравствуйте! 👋\n\n"
-        "Если вы пришли по поводу промокодов, "
-        "вам сюда!\n\n"
-        "Здесь можно подать заявку и узнать её статус.\n\n"
-        "👇 Выберите действие:",
-        reply_markup=main_menu(),
-        parse_mode="HTML"
+        "Здравствуйте! 👋 Если вы пришли по поводу промокодов, вам сюда!",
+        reply_markup=main_keyboard
     )
 
 
-# =========================
-# НАЧАЛО АНКЕТЫ
-# =========================
+@router.message(Command("cancel"))
+@router.message(F.text == "❌ Отмена")
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
 
-@dp.callback_query(F.data == "new_application")
-async def new_application(callback: CallbackQuery, state: FSMContext):
-    user_id = callback.from_user.id
+    await message.answer(
+        "❌ Действие отменено.",
+        reply_markup=main_keyboard
+    )
 
-    remaining = await get_cooldown(user_id)
 
-    if remaining > 0:
-        minutes = remaining // 60
-        seconds = remaining % 60
+@router.message(F.text == "📝 Подать заявку")
+async def begin_application(message: Message, state: FSMContext):
+    cooldown = await get_cooldown(message.from_user.id)
 
-        await callback.answer(
-            f"⏳ Подождите {minutes} мин. {seconds} сек.",
-            show_alert=True
+    if cooldown:
+        await message.answer(
+            "⏳ Вы уже отправили заявку.\n"
+            f"Попробуйте снова через {format_time(cooldown)}."
         )
         return
 
     await state.clear()
-    await state.set_state(Form.photo)
-
-    await callback.message.answer(
-        "🎟 <b>НОВАЯ ЗАЯВКА</b>\n\n"
-        f"{progress(1)}\n\n"
-        "📸 <b>Шаг 1 из 3 — доказательство</b>\n\n"
-        "Отправьте фотографию или видео, "
-        "где видно, что вы вводили промокод.",
-        reply_markup=cancel_keyboard(),
-        parse_mode="HTML"
-    )
-
-    await callback.answer()
-
-
-# =========================
-# ОТМЕНА АНКЕТЫ
-# =========================
-
-@dp.callback_query(F.data == "cancel_form")
-async def cancel_form(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-
-    await callback.message.answer(
-        "❌ Заполнение анкеты отменено.",
-        reply_markup=main_menu()
-    )
-
-    await callback.answer()
-
-
-# =========================
-# ФОТО ИЛИ ВИДЕО
-# =========================
-
-@dp.message(Form.photo, F.photo | F.video)
-async def get_media(message: Message, state: FSMContext):
-    if message.photo:
-        media_type = "photo"
-        media_id = message.photo[-1].file_id
-    else:
-        media_type = "video"
-        media_id = message.video.file_id
-
-    await state.update_data(
-        media_type=media_type,
-        media_id=media_id
-    )
-
-    await state.set_state(Form.static)
+    await state.set_state(ApplicationForm.waiting_media)
 
     await message.answer(
-        "🎟 <b>PROMO BOT</b>\n\n"
-        f"{progress(2)}\n\n"
-        "🔢 <b>Шаг 2 из 3 — статик</b>\n\n"
-        "Введите свой статик (только цифры).",
-        reply_markup=cancel_keyboard(),
-        parse_mode="HTML"
+        "📸 Отправьте фото или видео, подтверждающее ввод промокода."
     )
 
 
-@dp.message(Form.photo)
-async def wrong_media(message: Message):
-    await message.answer("❗ Отправьте фотографию или видео.")
+@router.message(F.text == "📄 Мои заявки")
+async def my_applications(message: Message, state: FSMContext):
+    await state.clear()
 
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("""
+            SELECT id, server, status, created_at
+            FROM applications
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 5
+        """, (message.from_user.id,)) as cursor:
+            rows = await cursor.fetchall()
 
-# =========================
-# СТАТИК
-# =========================
+    if not rows:
+        await message.answer("У вас пока нет заявок.")
+        return
 
-@dp.message(Form.static)
-async def get_static(message: Message, state: FSMContext):
-    static = (message.text or "").strip()
+    text = "📄 <b>Ваши последние заявки:</b>\n\n"
 
-    if not static.isdecimal():
-        await message.answer(
-            "❗ Статик должен содержать только цифры."
+    for app_id, server, status, created in rows:
+        text += (
+            f"Заявка №{app_id}\n"
+            f"Сервер: {html.escape(server)}\n"
+            f"Статус: {html.escape(status)}\n\n"
         )
+
+    await message.answer(text)
+
+
+# =========================
+# АНКЕТА: ФОТО ИЛИ ВИДЕО
+# =========================
+
+@router.message(ApplicationForm.waiting_media, F.photo)
+async def receive_photo(message: Message, state: FSMContext):
+    await state.update_data(
+        media_type="photo",
+        media_id=message.photo[-1].file_id
+    )
+
+    await state.set_state(ApplicationForm.waiting_static)
+
+    await message.answer("🔢 Теперь отправьте свой статик (только цифры).")
+
+
+@router.message(ApplicationForm.waiting_media, F.video)
+async def receive_video(message: Message, state: FSMContext):
+    await state.update_data(
+        media_type="video",
+        media_id=message.video.file_id
+    )
+
+    await state.set_state(ApplicationForm.waiting_static)
+
+    await message.answer("🔢 Теперь отправьте свой статик (только цифры).")
+
+
+@router.message(ApplicationForm.waiting_media)
+async def wrong_media(message: Message):
+    await message.answer("❗ Пожалуйста, отправьте именно фото или видео.")
+
+
+# =========================
+# АНКЕТА: СТАТИК
+# =========================
+
+@router.message(ApplicationForm.waiting_static, F.text)
+async def receive_static(message: Message, state: FSMContext):
+    static = message.text.strip()
+
+    if not static.isdigit():
+        await message.answer("❗ Статик должен содержать только цифры.")
         return
 
     await state.update_data(static=static)
-    await state.set_state(Form.server)
+    await state.set_state(ApplicationForm.waiting_server)
 
-    await message.answer(
-        "🎟 <b>PROMO BOT</b>\n\n"
-        f"{progress(3)}\n\n"
-        "🎮 <b>Шаг 3 из 3 — сервер</b>\n\n"
-        "Напишите название вашего сервера.",
-        reply_markup=cancel_keyboard(),
-        parse_mode="HTML"
-    )
+    await message.answer("🌐 Теперь напишите название вашего сервера.")
+
+
+@router.message(ApplicationForm.waiting_static)
+async def wrong_static(message: Message):
+    await message.answer("❗ Отправьте статик текстом, только цифры.")
 
 
 # =========================
-# СЕРВЕР И ОТПРАВКА ЗАЯВКИ
+# АНКЕТА: СЕРВЕР И ОТПРАВКА
 # =========================
 
-@dp.message(Form.server)
-async def get_server(message: Message, state: FSMContext):
-    server = (message.text or "").strip()
+@router.message(ApplicationForm.waiting_server, F.text)
+async def receive_server(message: Message, state: FSMContext):
+    server = message.text.strip()
 
-    if not server:
-        await message.answer("❗ Напишите название сервера.")
+    if len(server) < 2:
+        await message.answer("❗ Напишите корректное название сервера.")
         return
 
-    if len(server) > 100:
-        await message.answer("❗ Название сервера слишком длинное.")
+    user_id = message.from_user.id
+    username = message.from_user.username
+
+    cooldown = await get_cooldown(user_id)
+
+    if cooldown:
+        await state.clear()
+        await message.answer(
+            f"⏳ Подождите ещё {format_time(cooldown)}.",
+            reply_markup=main_keyboard
+        )
         return
 
     data = await state.get_data()
 
-    app_id = uuid.uuid4().hex[:12]
+    media_type = data["media_type"]
+    media_id = data["media_id"]
+    static = data["static"]
 
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else "не указан"
-    )
-
-    caption = (
-        "📩 <b>НОВАЯ ЗАЯВКА</b>\n\n"
-        f"🆔 Номер: <code>{app_id}</code>\n"
-        f"👤 Пользователь: {escape(username)}\n"
-        f"🔢 Статик: <code>{escape(data['static'])}</code>\n"
-        f"🎮 Сервер: {escape(server)}\n\n"
-        "⏳ Ожидает проверки."
-    )
-
-    async with db.acquire() as conn:
-        await conn.execute("""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
             INSERT INTO applications (
-                id, user_id, username, media_type,
-                media_id, static, server, status
+                user_id, username, static, server,
+                media_type, media_id, status, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
-        """,
-            app_id,
-            message.from_user.id,
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (
+            user_id,
             username,
-            data["media_type"],
-            data["media_id"],
-            data["static"],
-            server
-        )
+            static,
+            server,
+            media_type,
+            media_id,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+        app_id = cursor.lastrowid
+        await db.commit()
+
+    app = await get_application(app_id)
+    caption = application_caption(app)
 
     sent_count = 0
 
     for admin_id in ADMIN_IDS:
         try:
-            if data["media_type"] == "photo":
+            if media_type == "photo":
                 sent = await bot.send_photo(
-                    chat_id=admin_id,
-                    photo=data["media_id"],
+                    admin_id,
+                    media_id,
                     caption=caption,
-                    reply_markup=admin_keyboard(app_id),
-                    parse_mode="HTML"
+                    reply_markup=admin_keyboard(app_id)
                 )
             else:
                 sent = await bot.send_video(
-                    chat_id=admin_id,
-                    video=data["media_id"],
+                    admin_id,
+                    media_id,
                     caption=caption,
-                    reply_markup=admin_keyboard(app_id),
-                    parse_mode="HTML"
+                    reply_markup=admin_keyboard(app_id)
                 )
 
-            async with db.acquire() as conn:
-                await conn.execute("""
-                    INSERT INTO admin_messages (
-                        app_id, admin_id, message_id
-                    )
-                    VALUES ($1, $2, $3)
-                """, app_id, admin_id, sent.message_id)
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("""
+                    INSERT INTO admin_messages
+                    (app_id, admin_id, message_id)
+                    VALUES (?, ?, ?)
+                """, (app_id, admin_id, sent.message_id))
+                await db.commit()
 
             sent_count += 1
 
-        except Exception as error:
-            print(f"Не удалось отправить заявку админу {admin_id}:", error)
-
-    if sent_count == 0:
-        async with db.acquire() as conn:
-            await conn.execute("""
-                DELETE FROM applications WHERE id = $1
-            """, app_id)
-
-        await message.answer(
-            "❌ Не удалось передать заявку администраторам. "
-            "Попробуйте позже."
-        )
-        await state.clear()
-        return
-
-    await set_cooldown(message.from_user.id)
-
-    await message.answer(
-        "🎉 <b>ЗАЯВКА ОТПРАВЛЕНА!</b>\n\n"
-        "Ваша анкета передана администратору.\n"
-        "Ожидайте решения. 📩\n\n"
-        "⏳ Следующую заявку можно отправить через 5 минут.",
-        reply_markup=main_menu(),
-        parse_mode="HTML"
-    )
+        except Exception as e:
+            print(f"Не удалось отправить заявку админу {admin_id}: {e}")
 
     await state.clear()
 
+    if sent_count == 0:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE applications SET status = 'send_error' WHERE id = ?",
+                (app_id,)
+            )
+            await db.commit()
 
-# =========================
-# МОИ ЗАЯВКИ
-# =========================
-
-@dp.callback_query(F.data == "my_applications")
-async def my_applications(callback: CallbackQuery):
-    async with db.acquire() as conn:
-        rows = await conn.fetch("""
-            SELECT id, server, status, reason
-            FROM applications
-            WHERE user_id = $1
-            ORDER BY created_at DESC
-            LIMIT 10
-        """, callback.from_user.id)
-
-    if not rows:
-        await callback.message.answer(
-            "📋 У вас пока нет заявок.",
-            reply_markup=main_menu()
+        await message.answer(
+            "⚠️ Не удалось отправить заявку администраторам. "
+            "Попробуйте позже.",
+            reply_markup=main_keyboard
         )
-        await callback.answer()
         return
 
-    status_names = {
-        "pending": "⏳ На рассмотрении",
-        "awaiting_reason": "⏳ Обрабатывается",
-        "approved": "✅ Одобрена",
-        "rejected": "❌ Отклонена"
-    }
+    await set_cooldown(user_id)
 
-    text = "📋 <b>ВАШИ ПОСЛЕДНИЕ ЗАЯВКИ</b>\n\n"
-
-    for app in rows:
-        text += (
-            f"🆔 <code>{escape(app['id'])}</code>\n"
-            f"🎮 Сервер: {escape(app['server'])}\n"
-            f"Статус: {status_names.get(app['status'], 'Неизвестно')}\n"
-        )
-
-        if app["reason"]:
-            text += f"Причина: {escape(app['reason'])}\n"
-
-        text += "\n"
-
-    await callback.message.answer(
-        text,
-        reply_markup=main_menu(),
-        parse_mode="HTML"
+    await message.answer(
+        "✅ Ваша заявка отправлена администраторам!\n"
+        "Ожидайте решения.",
+        reply_markup=main_keyboard
     )
 
-    await callback.answer()
+
+@router.message(ApplicationForm.waiting_server)
+async def wrong_server(message: Message):
+    await message.answer("❗ Напишите название сервера текстом.")
 
 
 # =========================
-# ОДОБРЕНИЕ ЗАЯВКИ
+# АДМИН: ВЫДАТЬ
 # =========================
 
-@dp.callback_query(F.data.startswith("approve:"))
-async def approve(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("approve:"))
+async def approve_application(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
-    app_id = callback.data.split(":", 1)[1]
+    app_id = int(callback.data.split(":")[1])
+    app = await get_application(app_id)
 
-    async with db.acquire() as conn:
-        app = await conn.fetchrow("""
-            UPDATE applications
-            SET status = 'approved'
-            WHERE id = $1 AND status = 'pending'
-            RETURNING user_id
-        """, app_id)
-
-    if not app:
-        await callback.answer(
-            "Заявка уже обработана.",
-            show_alert=True
-        )
+    if not app or app[7] != "pending":
+        await callback.answer("Заявка уже обработана.")
         return
 
-    await update_admin_messages(
-        app_id,
-        "✅ <b>ЗАЯВКА ОДОБРЕНА</b>"
-    )
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE applications SET status = 'approved' WHERE id = ?",
+            (app_id,)
+        )
+        await db.commit()
+
+    app = await get_application(app_id)
+    await update_admin_messages(app_id, application_caption(app))
 
     try:
         await bot.send_message(
-            app["user_id"],
-            "🎉 <b>ВАША ЗАЯВКА ОДОБРЕНА!</b>\n\n"
-            "Поздравляем!",
-            parse_mode="HTML"
+            app[1],
+            f"🎉 Ваша заявка №{app_id} одобрена! Промокод выдан."
         )
-    except Exception as error:
-        print("Не удалось уведомить пользователя:", error)
+    except Exception as e:
+        print("Не удалось уведомить пользователя:", e)
 
-    await callback.answer("Заявка одобрена!")
+    await callback.answer("Заявка одобрена.")
 
 
 # =========================
-# ОТКАЗ В ЗАЯВКЕ
+# АДМИН: ОТКАЗ
 # =========================
 
-@dp.callback_query(F.data.startswith("reject:"))
-async def reject(callback: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.startswith("reject:"))
+async def reject_application(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
-    app_id = callback.data.split(":", 1)[1]
+    app_id = int(callback.data.split(":")[1])
+    app = await get_application(app_id)
 
-    async with db.acquire() as conn:
-        app = await conn.fetchrow("""
-            UPDATE applications
-            SET status = 'awaiting_reason'
-            WHERE id = $1 AND status = 'pending'
-            RETURNING user_id
-        """, app_id)
-
-    if not app:
-        await callback.answer(
-            "Заявка уже обработана.",
-            show_alert=True
-        )
+    if not app or app[7] != "pending":
+        await callback.answer("Заявка уже обрабатывается.")
         return
 
-    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE applications SET status = 'awaiting_reason' WHERE id = ?",
+            (app_id,)
+        )
+        await db.commit()
+
+    await state.set_state(RejectForm.waiting_reason)
     await state.update_data(reject_app_id=app_id)
-    await state.set_state(RejectForm.reason)
 
     await callback.message.answer(
-        "✏️ <b>ПРИЧИНА ОТКАЗА</b>\n\n"
-        "Напишите причину отказа для пользователя.\n\n"
-        "Для отмены отправьте /cancel.",
-        parse_mode="HTML"
+        f"Напишите причину отказа для заявки №{app_id}."
     )
 
     await callback.answer()
 
 
-# =========================
-# ПРИЧИНА ОТКАЗА
-# =========================
-
-@dp.message(RejectForm.reason)
-async def reject_reason(message: Message, state: FSMContext):
+@router.message(RejectForm.waiting_reason, F.text)
+async def receive_reject_reason(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         return
 
-    reason = (message.text or "").strip()
+    reason = message.text.strip()
 
-    if not reason:
-        await message.answer("Напишите причину текстом.")
-        return
-
-    if len(reason) > 500:
-        await message.answer("Причина слишком длинная. Максимум 500 символов.")
+    if len(reason) < 2:
+        await message.answer("Напишите причину подробнее.")
         return
 
     data = await state.get_data()
-    app_id = data.get("reject_app_id")
+    app_id = data["reject_app_id"]
 
-    async with db.acquire() as conn:
-        app = await conn.fetchrow("""
-            UPDATE applications
-            SET status = 'rejected', reason = $2
-            WHERE id = $1 AND status = 'awaiting_reason'
-            RETURNING user_id
-        """, app_id, reason)
+    app = await get_application(app_id)
 
-    if not app:
-        await message.answer("Заявка уже обработана или не найдена.")
+    if not app or app[7] != "awaiting_reason":
         await state.clear()
+        await message.answer("Эта заявка уже обработана.")
         return
 
-    # После отказа новая заявка разрешена сразу
-    await remove_cooldown(app["user_id"])
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE applications
+            SET status = 'rejected', reject_reason = ?
+            WHERE id = ?
+        """, (reason, app_id))
+        await db.commit()
 
-    await update_admin_messages(
-        app_id,
-        "❌ <b>ЗАЯВКА ОТКЛОНЕНА</b>\n"
-        f"Причина: {escape(reason)}"
-    )
+    # После отказа пользователь может подать заявку снова
+    await remove_cooldown(app[1])
+
+    app = await get_application(app_id)
+    await update_admin_messages(app_id, application_caption(app))
 
     try:
         await bot.send_message(
-            app["user_id"],
-            "❌ <b>ВАША ЗАЯВКА ОТКЛОНЕНА</b>\n\n"
-            f"Причина: {escape(reason)}\n\n"
-            "🔄 Вы можете сразу подать новую заявку!",
-            parse_mode="HTML",
-            reply_markup=main_menu()
+            app[1],
+            f"❌ Ваша заявка №{app_id} отклонена.\n\n"
+            f"Причина: {html.escape(reason)}\n\n"
+            "Вы можете сразу подать новую заявку."
         )
-    except Exception as error:
-        print("Не удалось уведомить пользователя:", error)
-
-    await message.answer("❌ Заявка отклонена.")
-    await state.clear()
-
-
-# =========================
-# ОТМЕНА КОМАНДОЙ
-# =========================
-
-@dp.message(Command("cancel"))
-async def cancel(message: Message, state: FSMContext):
-    data = await state.get_data()
-    app_id = data.get("reject_app_id")
-
-    if message.from_user.id in ADMIN_IDS and app_id:
-        async with db.acquire() as conn:
-            await conn.execute("""
-                UPDATE applications
-                SET status = 'pending'
-                WHERE id = $1 AND status = 'awaiting_reason'
-            """, app_id)
+    except Exception as e:
+        print("Не удалось уведомить пользователя:", e)
 
     await state.clear()
 
     await message.answer(
-        "❌ Действие отменено.",
-        reply_markup=main_menu()
+        f"✅ Заявка №{app_id} отклонена. Пользователь уведомлён."
     )
 
 
+@router.message(RejectForm.waiting_reason)
+async def wrong_reject_reason(message: Message):
+    await message.answer("Пожалуйста, отправьте причину отказа текстом.")
+
+
 # =========================
-# НЕПОДХОДЯЩИЕ СООБЩЕНИЯ
+# НЕИЗВЕСТНЫЕ СООБЩЕНИЯ
 # =========================
 
-@dp.message()
-async def other_messages(message: Message):
+@router.message()
+async def unknown_message(message: Message):
     await message.answer(
-        "🎟 Используйте кнопки меню или отправьте /start."
+        "🎟 Используйте кнопки меню или отправьте /start.",
+        reply_markup=main_keyboard
     )
 
 
@@ -730,13 +659,9 @@ async def other_messages(message: Message):
 async def main():
     await init_db()
 
-    print("PROMO BOT 3.0 запущен")
+    print("PROMO BOT 3.0 SQLite запущен")
 
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await db.close()
-        await bot.session.close()
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
