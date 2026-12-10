@@ -89,6 +89,38 @@ def user_label(username, user_id):
     )
 
 
+async def get_applications_enabled():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT value
+            FROM settings
+            WHERE key = ?
+            """,
+            ("applications_enabled",)
+        )
+
+        row = await cursor.fetchone()
+
+    return row is None or row[0] == "1"
+
+
+async def set_applications_enabled(enabled: bool):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO settings (key, value)
+            VALUES (?, ?)
+            """,
+            (
+                "applications_enabled",
+                "1" if enabled else "0"
+            )
+        )
+
+        await db.commit()
+
+
 async def notify_creator(text):
     if CREATOR_ID not in ADMIN_IDS:
         return
@@ -255,6 +287,30 @@ def admin_keyboard(app_id):
     )
 
 
+def applications_control_keyboard(enabled):
+    if enabled:
+        button_text = "🔴 Отключить приём заявок"
+    else:
+        button_text = "🟢 Включить приём заявок"
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=button_text,
+                    callback_data="toggle_applications"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад в панель",
+                    callback_data="back_admin_panel"
+                )
+            ]
+        ]
+    )
+
+
 def admin_panel_keyboard(user_id):
     buttons = [
         [
@@ -295,6 +351,15 @@ def admin_panel_keyboard(user_id):
                 InlineKeyboardButton(
                     text="⚙️ Управление администраторами",
                     callback_data="panel_manage",
+                )
+            ]
+        )
+
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text="⚙️ Управление приёмом заявок",
+                    callback_data="applications_control",
                 )
             ]
         )
@@ -355,6 +420,26 @@ async def init_db():
                 reason TEXT,
                 created_at TEXT
             )
+            """
+        )
+
+        # Настройки бота
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+
+        # По умолчанию приём заявок включён.
+        # INSERT OR IGNORE не перезаписывает
+        # уже сохранённую настройку.
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO settings (key, value)
+            VALUES ('applications_enabled', '1')
             """
         )
 
@@ -509,6 +594,107 @@ async def close_admin_panel(
 
     await callback.message.delete()
     await callback.answer("Панель закрыта.")
+
+
+# ==================================================
+# УПРАВЛЕНИЕ ПРИЁМОМ ЗАЯВОК
+# ==================================================
+
+@dp.callback_query(F.data == "applications_control")
+async def applications_control(
+    callback: CallbackQuery,
+):
+    if callback.from_user.id != CREATOR_ID:
+        await callback.answer(
+            "⛔ Только создатель может управлять приёмом заявок.",
+            show_alert=True,
+        )
+        return
+
+    enabled = await get_applications_enabled()
+
+    if enabled:
+        text = (
+            "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
+            "Пользователи могут отправлять новые заявки."
+        )
+    else:
+        text = (
+            "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
+            "Пользователи не могут отправлять новые заявки."
+        )
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=applications_control_keyboard(enabled)
+    )
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "toggle_applications")
+async def toggle_applications(
+    callback: CallbackQuery,
+):
+    if callback.from_user.id != CREATOR_ID:
+        await callback.answer(
+            "⛔ Нет доступа.",
+            show_alert=True,
+        )
+        return
+
+    enabled = await get_applications_enabled()
+    new_status = not enabled
+
+    await set_applications_enabled(new_status)
+
+    if new_status:
+        text = (
+            "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
+            "Пользователи снова могут отправлять заявки."
+        )
+
+        answer_text = "Приём заявок включён."
+    else:
+        text = (
+            "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
+            "Новые заявки временно не принимаются."
+        )
+
+        answer_text = "Приём заявок отключён."
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=applications_control_keyboard(new_status)
+    )
+
+    await callback.answer(answer_text)
+
+    await notify_creator(
+        answer_text
+    )
+
+
+@dp.callback_query(F.data == "back_admin_panel")
+async def back_admin_panel(
+    callback: CallbackQuery,
+):
+    if not is_admin(callback.from_user.id):
+        await callback.answer(
+            "Нет доступа.",
+            show_alert=True,
+        )
+        return
+
+    await callback.message.edit_text(
+        "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА\n\n"
+        "Выбери нужный раздел:",
+        reply_markup=admin_panel_keyboard(
+            callback.from_user.id
+        )
+    )
+
+    await callback.answer()
 
 
 # ==================================================
@@ -822,6 +1008,15 @@ async def new_application(
     message: Message,
     state: FSMContext,
 ):
+    enabled = await get_applications_enabled()
+
+    if not enabled:
+        await message.answer(
+            "⛔ Приём заявок временно отключён.\n\n"
+            "Попробуй отправить заявку позже."
+        )
+        return
+
     await state.clear()
     await state.set_state(ApplicationForm.photo)
 
@@ -916,6 +1111,21 @@ async def receive_server(
     message: Message,
     state: FSMContext,
 ):
+    # Повторная проверка: если приём закрыли,
+    # пока пользователь заполнял форму,
+    # заявка не будет сохранена.
+    enabled = await get_applications_enabled()
+
+    if not enabled:
+        await state.clear()
+
+        await message.answer(
+            "⛔ Приём заявок отключён.\n\n"
+            "Твоя незавершённая заявка отменена. "
+            "Попробуй позже."
+        )
+        return
+
     server = (
         message.text.strip()
         if message.text
