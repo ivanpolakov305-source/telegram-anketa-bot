@@ -18,9 +18,10 @@ from aiogram.types import (
 from aiogram.exceptions import TelegramBadRequest
 
 TOKEN = os.getenv("BOT_TOKEN")
-
-# Администраторы
 ADMIN_IDS = {1538418594}
+
+if not TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN!")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -38,6 +39,35 @@ class RejectForm(StatesGroup):
     reason = State()
 
 
+# Главное меню
+def main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="📝 Подать заявку",
+                callback_data="new_application"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📋 Мои заявки",
+                callback_data="my_applications"
+            )
+        ]
+    ])
+
+
+def cancel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="❌ Отменить",
+                callback_data="cancel_form"
+            )
+        ]
+    ])
+
+
 def admin_keyboard(app_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -53,30 +83,61 @@ def admin_keyboard(app_id):
     ])
 
 
+def progress(step):
+    bars = ["▫️", "▫️", "▫️"]
+    for i in range(step):
+        bars[i] = "🟦"
+    return " ".join(bars)
+
+
+# Приветствие
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
+        "🎟 <b>PROMO BOT</b>\n\n"
         "Здравствуйте! 👋\n\n"
         "Если вы пришли по поводу промокодов, "
         "вам сюда!\n\n"
-        "📸 Отправьте фотографию или видео, "
-        "где видно, что вы вводили промокод."
+        "Здесь вы можете подать заявку и узнать её статус.\n\n"
+        "👇 Выберите действие:",
+        reply_markup=main_menu(),
+        parse_mode="HTML"
     )
 
+
+# Начало анкеты
+@dp.callback_query(F.data == "new_application")
+async def new_application(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     await state.set_state(Form.photo)
 
-
-@dp.message(Command("cancel"))
-async def cancel(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "Анкета отменена. Чтобы начать заново, отправьте /start."
+    await callback.message.answer(
+        "🎟 <b>НОВАЯ ЗАЯВКА</b>\n\n"
+        f"{progress(1)}\n\n"
+        "📸 <b>Шаг 1 из 3 — доказательство</b>\n\n"
+        "Отправьте фотографию или видео, "
+        "где видно, что вы вводили промокод.",
+        reply_markup=cancel_keyboard(),
+        parse_mode="HTML"
     )
+    await callback.answer()
 
 
-# Получение фотографии или видео
+# Отмена
+@dp.callback_query(F.data == "cancel_form")
+async def cancel_form(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+
+    await callback.message.answer(
+        "❌ Заполнение анкеты отменено.",
+        reply_markup=main_menu()
+    )
+    await callback.answer()
+
+
+# Фото или видео
 @dp.message(Form.photo, F.photo | F.video)
 async def get_media(message: Message, state: FSMContext):
     if message.photo:
@@ -92,21 +153,25 @@ async def get_media(message: Message, state: FSMContext):
     )
 
     await state.set_state(Form.static)
+
     await message.answer(
-        "✅ Доказательство получено!\n\n"
-        "🔢 Теперь введите свой статик (только цифры):"
+        "🎟 <b>PROMO BOT</b>\n\n"
+        f"{progress(2)}\n\n"
+        "🔢 <b>Шаг 2 из 3 — статик</b>\n\n"
+        "Введите свой статик (только цифры).",
+        reply_markup=cancel_keyboard(),
+        parse_mode="HTML"
     )
 
 
 @dp.message(Form.photo)
 async def wrong_media(message: Message):
     await message.answer(
-        "❗ Отправьте фотографию или видео, "
-        "где видно, что вы вводили промокод."
+        "❗ Отправьте именно фотографию или видео."
     )
 
 
-# Получение статика
+# Статик
 @dp.message(Form.static)
 async def get_static(message: Message, state: FSMContext):
     static = (message.text or "").strip()
@@ -120,16 +185,23 @@ async def get_static(message: Message, state: FSMContext):
     await state.update_data(static=static)
     await state.set_state(Form.server)
 
-    await message.answer("🎮 Напишите название сервера:")
+    await message.answer(
+        "🎟 <b>PROMO BOT</b>\n\n"
+        f"{progress(3)}\n\n"
+        "🎮 <b>Шаг 3 из 3 — сервер</b>\n\n"
+        "Напишите название вашего сервера.",
+        reply_markup=cancel_keyboard(),
+        parse_mode="HTML"
+    )
 
 
-# Получение сервера и отправка заявки
+# Сервер
 @dp.message(Form.server)
 async def get_server(message: Message, state: FSMContext):
     server = (message.text or "").strip()
 
     if not server:
-        await message.answer("Введите название сервера текстом.")
+        await message.answer("❗ Напишите название сервера.")
         return
 
     data = await state.get_data()
@@ -154,26 +226,28 @@ async def get_server(message: Message, state: FSMContext):
     }
 
     caption = (
-        "📩 <b>Новая заявка!</b>\n\n"
+        "📩 <b>НОВАЯ ЗАЯВКА</b>\n\n"
+        f"🆔 Номер: <code>{app_id}</code>\n"
         f"👤 Пользователь: {escape(username)}\n"
         f"🔢 Статик: <code>{escape(data['static'])}</code>\n"
-        f"🎮 Сервер: {escape(server)}"
+        f"🎮 Сервер: {escape(server)}\n\n"
+        "⏳ Ожидает проверки."
     )
 
     try:
         for admin_id in ADMIN_IDS:
             if data["media_type"] == "photo":
                 sent = await bot.send_photo(
-                    chat_id=admin_id,
-                    photo=data["media_id"],
+                    admin_id,
+                    data["media_id"],
                     caption=caption,
                     reply_markup=admin_keyboard(app_id),
                     parse_mode="HTML"
                 )
             else:
                 sent = await bot.send_video(
-                    chat_id=admin_id,
-                    video=data["media_id"],
+                    admin_id,
+                    data["media_id"],
                     caption=caption,
                     reply_markup=admin_keyboard(app_id),
                     parse_mode="HTML"
@@ -192,32 +266,84 @@ async def get_server(message: Message, state: FSMContext):
         return
 
     await message.answer(
-        "✅ Ваша анкета отправлена администратору!\n\n"
-        "Ожидайте решения."
+        "🎉 <b>ЗАЯВКА ОТПРАВЛЕНА!</b>\n\n"
+        "Ваша анкета передана администратору.\n"
+        "Ожидайте решения. 📩",
+        reply_markup=main_menu(),
+        parse_mode="HTML"
     )
 
     await state.clear()
 
 
-# Обновление заявок у администраторов
+# Мои заявки
+@dp.callback_query(F.data == "my_applications")
+async def my_applications(callback: CallbackQuery):
+    user_apps = [
+        (app_id, app)
+        for app_id, app in applications.items()
+        if app["user_id"] == callback.from_user.id
+    ]
+
+    if not user_apps:
+        await callback.message.answer(
+            "📋 У вас пока нет заявок.",
+            reply_markup=main_menu()
+        )
+        await callback.answer()
+        return
+
+    text = "📋 <b>ВАШИ ЗАЯВКИ</b>\n\n"
+
+    status_names = {
+        "pending": "⏳ На рассмотрении",
+        "approved": "✅ Одобрена",
+        "rejected": "❌ Отклонена",
+        "awaiting_reason": "⏳ Обрабатывается"
+    }
+
+    for app_id, app in user_apps:
+        text += (
+            f"🆔 <code>{app_id}</code>\n"
+            f"🎮 Сервер: {escape(app['server'])}\n"
+            f"Статус: {status_names.get(app['status'], app['status'])}\n"
+        )
+
+        if app.get("reason"):
+            text += f"Причина: {escape(app['reason'])}\n"
+
+        text += "\n"
+
+    await callback.message.answer(
+        text,
+        reply_markup=main_menu(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+# Обновление сообщения администратора
 async def update_admin_messages(app_id, status_text):
     app = applications.get(app_id)
 
     if not app:
         return
 
+    caption = (
+        "📩 <b>ЗАЯВКА</b>\n\n"
+        f"🆔 Номер: <code>{app_id}</code>\n"
+        f"👤 Пользователь: {escape(app['username'])}\n"
+        f"🔢 Статик: <code>{escape(app['static'])}</code>\n"
+        f"🎮 Сервер: {escape(app['server'])}\n\n"
+        f"{status_text}"
+    )
+
     for admin_id, message_id in app["admin_messages"]:
         try:
             await bot.edit_message_caption(
                 chat_id=admin_id,
                 message_id=message_id,
-                caption=(
-                    "📩 <b>Заявка</b>\n\n"
-                    f"👤 Пользователь: {escape(app['username'])}\n"
-                    f"🔢 Статик: <code>{escape(app['static'])}</code>\n"
-                    f"🎮 Сервер: {escape(app['server'])}\n\n"
-                    f"{status_text}"
-                ),
+                caption=caption,
                 parse_mode="HTML",
                 reply_markup=None
             )
@@ -225,14 +351,11 @@ async def update_admin_messages(app_id, status_text):
             pass
 
 
-# Одобрение заявки
+# Одобрение
 @dp.callback_query(F.data.startswith("approve:"))
 async def approve(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "У вас нет прав администратора.",
-            show_alert=True
-        )
+        await callback.answer("Нет доступа.", show_alert=True)
         return
 
     app_id = callback.data.split(":", 1)[1]
@@ -246,28 +369,27 @@ async def approve(callback: CallbackQuery):
 
     await update_admin_messages(
         app_id,
-        "✅ <b>Заявка одобрена</b>"
+        "✅ <b>ЗАЯВКА ОДОБРЕНА</b>"
     )
 
     try:
         await bot.send_message(
             app["user_id"],
-            "✅ Ваша анкета одобрена!"
+            "🎉 <b>ВАША ЗАЯВКА ОДОБРЕНА!</b>\n\n"
+            "Поздравляем!",
+            parse_mode="HTML"
         )
     except Exception:
         pass
 
-    await callback.answer("Заявка одобрена!")
+    await callback.answer("Одобрено!")
 
 
-# Запрос причины отказа
+# Отказ
 @dp.callback_query(F.data.startswith("reject:"))
 async def reject(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "У вас нет прав администратора.",
-            show_alert=True
-        )
+        await callback.answer("Нет доступа.", show_alert=True)
         return
 
     app_id = callback.data.split(":", 1)[1]
@@ -283,13 +405,14 @@ async def reject(callback: CallbackQuery, state: FSMContext):
     await state.set_state(RejectForm.reason)
 
     await callback.message.answer(
-        "✏️ Напишите причину отказа:"
+        "✏️ <b>ПРИЧИНА ОТКАЗА</b>\n\n"
+        "Напишите причину отказа для пользователя.",
+        parse_mode="HTML"
     )
 
     await callback.answer()
 
 
-# Получение причины отказа
 @dp.message(RejectForm.reason)
 async def reject_reason(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
@@ -315,15 +438,17 @@ async def reject_reason(message: Message, state: FSMContext):
 
     await update_admin_messages(
         app_id,
-        "❌ <b>Заявка отклонена</b>\n"
+        "❌ <b>ЗАЯВКА ОТКЛОНЕНА</b>\n"
         f"Причина: {escape(reason)}"
     )
 
     try:
         await bot.send_message(
             app["user_id"],
-            "❌ Ваша анкета отклонена.\n\n"
-            f"Причина: {reason}"
+            "❌ <b>ВАША ЗАЯВКА ОТКЛОНЕНА</b>\n\n"
+            f"Причина: {escape(reason)}\n\n"
+            "Вы можете подать новую заявку.",
+            parse_mode="HTML"
         )
     except Exception:
         await message.answer(
@@ -334,19 +459,25 @@ async def reject_reason(message: Message, state: FSMContext):
     await state.clear()
 
 
-# Все остальные сообщения
+# Отмена командой
+@dp.message(Command("cancel"))
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Анкета отменена.",
+        reply_markup=main_menu()
+    )
+
+
+# Остальные сообщения
 @dp.message()
 async def other_messages(message: Message):
     await message.answer(
-        "❌ Здесь можно только заполнить анкету.\n"
-        "Нажмите /start, чтобы начать."
+        "🎟 Используйте кнопки меню или отправьте /start."
     )
 
 
 async def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables.")
-
     await dp.start_polling(bot)
 
 
