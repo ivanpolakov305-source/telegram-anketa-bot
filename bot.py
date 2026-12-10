@@ -16,12 +16,13 @@ TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 1538418594
 
 if not TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN")
+    raise RuntimeError("BOT_TOKEN не задан!")
 
 bot = Bot(
     TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
 )
+
 dp = Dispatcher(storage=MemoryStorage())
 
 
@@ -34,26 +35,38 @@ class Form(StatesGroup):
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Привет! Заполни анкету.\n\n📸 Отправь фото:")
+    await message.answer(
+        "Привет! Заполни анкету.\n\n"
+        "📸 Отправь свою фотографию:"
+    )
     await state.set_state(Form.photo)
 
 
 @dp.message(Form.photo, F.photo)
-async def photo(message: Message, state: FSMContext):
-    await state.update_data(photo=message.photo[-1].file_id)
-    await message.answer("✅ Фото принято!\n\n🔢 Введи статик:")
+async def get_photo(message: Message, state: FSMContext):
+    await state.update_data(
+        photo=message.photo[-1].file_id
+    )
+    await message.answer(
+        "✅ Фото получено!\n\n"
+        "🔢 Введи свой статик:"
+    )
     await state.set_state(Form.static)
 
 
 @dp.message(Form.photo)
 async def wrong_photo(message: Message):
-    await message.answer("Отправь фотографию, пожалуйста.")
+    await message.answer("Пожалуйста, отправь фотографию.")
 
 
 @dp.message(Form.static)
 async def get_static(message: Message, state: FSMContext):
-    await state.update_data(static=message.text or "")
-    await message.answer("🖥 Укажи название сервера:")
+    await state.update_data(
+        static=message.text or ""
+    )
+    await message.answer(
+        "🖥 Теперь укажи свой сервер:"
+    )
     await state.set_state(Form.server)
 
 
@@ -61,27 +74,39 @@ async def get_static(message: Message, state: FSMContext):
 async def get_server(message: Message, state: FSMContext):
     data = await state.get_data()
 
+    username = message.from_user.username
+
+    if username:
+        user_line = f"👤 Username: @{escape(username)}"
+    else:
+        user_line = "👤 Username: отсутствует"
+
     caption = (
         "📋 <b>НОВАЯ АНКЕТА</b>\n\n"
         f"🔢 Статик: {escape(data['static'])}\n"
         f"🖥 Сервер: {escape(message.text or '')}\n"
-        f"👤 Пользователь: {message.from_user.id}"
+        f"{user_line}"
     )
 
     await bot.send_photo(
-        ADMIN_ID,
-        data["photo"],
+        chat_id=ADMIN_ID,
+        photo=data["photo"],
         caption=caption
     )
 
-    await message.answer("✅ Анкета отправлена администратору!")
+    await message.answer(
+        "✅ Твоя анкета успешно отправлена!"
+    )
+
     await state.clear()
 
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Анкета отменена. Для начала нажми /start.")
+    await message.answer(
+        "Анкета отменена. Нажми /start, чтобы начать заново."
+    )
 
 
 async def main():
