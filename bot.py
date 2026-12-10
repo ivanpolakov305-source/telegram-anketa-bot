@@ -16,7 +16,6 @@ from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton
 )
 
-
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = {
     int(x.strip())
@@ -92,6 +91,10 @@ def admin_panel_keyboard():
     ])
 
 
+def username_text(username):
+    return f"@{username}" if username else "не указан"
+
+
 # ---------- БАЗА ДАННЫХ ----------
 
 async def init_db():
@@ -123,11 +126,7 @@ async def get_application(app_id):
         return await cursor.fetchone()
 
 
-def username_text(username):
-    return f"@{username}" if username else "не указан"
-
-
-# ---------- СТАРТ ----------
+# ---------- СТАРТ И МЕНЮ ----------
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -139,15 +138,23 @@ async def start(message: Message, state: FSMContext):
     )
 
 
+@dp.message(Command("cancel"))
+@dp.message(F.text == BTN_CANCEL)
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Действие отменено. Вы вернулись в меню.",
+        reply_markup=main_keyboard
+    )
+
+
 # ---------- НОВАЯ ЗАЯВКА ----------
 
 @dp.message(F.text == BTN_NEW)
 async def new_application(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(Form.photo)
-    await message.answer(
-        "📸 Отправьте фото или видео подтверждения."
-    )
+    await message.answer("📸 Отправьте фото или видео подтверждения.")
 
 
 @dp.message(Form.photo, F.photo | F.video)
@@ -163,17 +170,16 @@ async def get_photo(message: Message, state: FSMContext):
         media_type=media_type,
         file_id=file_id
     )
-
     await state.set_state(Form.static)
-    await message.answer(
-        "🔢 Теперь отправьте статик (только цифры)."
-    )
+    await message.answer("🔢 Теперь отправьте статик (только цифры).")
 
 
 @dp.message(Form.photo)
 async def wrong_media(message: Message):
     await message.answer("Пожалуйста, отправьте фото или видео.")
 
+
+# ---------- СТАТИК ----------
 
 @dp.message(Form.static)
 async def get_static(message: Message, state: FSMContext):
@@ -183,9 +189,10 @@ async def get_static(message: Message, state: FSMContext):
 
     await state.update_data(static=message.text.strip())
     await state.set_state(Form.server)
-
     await message.answer("🌐 Укажите название сервера.")
 
+
+# ---------- СЕРВЕР И СОЗДАНИЕ ЗАЯВКИ ----------
 
 @dp.message(Form.server)
 async def get_server(message: Message, state: FSMContext):
@@ -198,7 +205,6 @@ async def get_server(message: Message, state: FSMContext):
     user_id = message.from_user.id
     username = message.from_user.username
     server = message.text.strip()
-
     created_at = datetime.now().strftime("%d.%m.%Y %H:%M")
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -235,34 +241,30 @@ async def get_server(message: Message, state: FSMContext):
         try:
             if data["media_type"] == "photo":
                 await bot.send_photo(
-                    admin_id,
-                    data["file_id"],
+                    admin_id, data["file_id"],
                     caption=caption,
                     reply_markup=admin_keyboard(app_id)
                 )
             else:
                 await bot.send_video(
-                    admin_id,
-                    data["file_id"],
+                    admin_id, data["file_id"],
                     caption=caption,
                     reply_markup=admin_keyboard(app_id)
                 )
             sent += 1
-        except Exception:
-            pass
+        except Exception as error:
+            print(f"Не удалось отправить заявку админу {admin_id}: {error}")
 
     await state.clear()
 
     if sent:
         await message.answer(
-            "✅ Заявка отправлена администраторам!\n"
-            "Ожидайте решения.",
+            "✅ Заявка отправлена администраторам!\nОжидайте решения.",
             reply_markup=main_keyboard
         )
     else:
         await message.answer(
-            "⚠️ Заявка сохранена, но не удалось отправить её "
-            "администраторам. Сообщите администратору.",
+            "⚠️ Заявка сохранена, но не удалось отправить её администраторам.",
             reply_markup=main_keyboard
         )
 
@@ -298,18 +300,6 @@ async def my_applications(message: Message):
         text += "\n"
 
     await message.answer(text)
-
-
-# ---------- ОТМЕНА ----------
-
-@dp.message(Command("cancel"))
-@dp.message(F.text == BTN_CANCEL)
-async def cancel(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "Действие отменено.",
-        reply_markup=main_keyboard
-    )
 
 
 # ---------- АДМИН-ПАНЕЛЬ ----------
@@ -356,7 +346,7 @@ async def view_application(call: CallbackQuery):
     await call.answer()
 
 
-# ---------- ВЫДАТЬ ПРОМОКОД ----------
+# ---------- ОДОБРЕНИЕ ----------
 
 @dp.callback_query(F.data.startswith("approve:"))
 async def approve_application(call: CallbackQuery):
@@ -368,7 +358,7 @@ async def approve_application(call: CallbackQuery):
     app = await get_application(app_id)
 
     if not app or app["status"] != "На рассмотрении":
-        await call.answer("Эта заявка уже обработана.", show_alert=True)
+        await call.answer("Заявка уже обработана.", show_alert=True)
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -383,8 +373,8 @@ async def approve_application(call: CallbackQuery):
             app["user_id"],
             f"✅ Ваша заявка №{app_id} одобрена!"
         )
-    except Exception:
-        pass
+    except Exception as error:
+        print(f"Не удалось уведомить пользователя: {error}")
 
     await call.message.edit_caption(
         caption=(call.message.caption or "") + "\n\n✅ ОДОБРЕНО",
@@ -405,7 +395,7 @@ async def reject_application(call: CallbackQuery, state: FSMContext):
     app = await get_application(app_id)
 
     if not app or app["status"] != "На рассмотрении":
-        await call.answer("Эта заявка уже обработана.", show_alert=True)
+        await call.answer("Заявка уже обработана.", show_alert=True)
         return
 
     await state.update_data(
@@ -433,7 +423,6 @@ async def reject_reason(message: Message, state: FSMContext):
     data = await state.get_data()
     app_id = data["app_id"]
     reason = message.text.strip()
-
     app = await get_application(app_id)
 
     if not app or app["status"] != "На рассмотрении":
@@ -456,8 +445,8 @@ async def reject_reason(message: Message, state: FSMContext):
             f"Причина: {reason}\n\n"
             f"Вы можете сразу отправить новую заявку."
         )
-    except Exception:
-        pass
+    except Exception as error:
+        print(f"Не удалось уведомить пользователя: {error}")
 
     try:
         await bot.edit_message_caption(
@@ -474,8 +463,8 @@ async def reject_reason(message: Message, state: FSMContext):
             ),
             reply_markup=None
         )
-    except Exception:
-        pass
+    except Exception as error:
+        print(f"Не удалось обновить сообщение админа: {error}")
 
     await state.clear()
     await message.answer("❌ Отказ оформлен.")
@@ -510,7 +499,7 @@ async def statistics(call: CallbackQuery):
     await call.answer()
 
 
-# ---------- ПОИСК ПОЛЬЗОВАТЕЛЯ ----------
+# ---------- ПОИСК ----------
 
 @dp.callback_query(F.data == "search")
 async def search_start(call: CallbackQuery, state: FSMContext):
@@ -520,8 +509,8 @@ async def search_start(call: CallbackQuery, state: FSMContext):
 
     await state.set_state(AdminForm.search)
     await call.message.answer(
-        "🔎 Отправьте Telegram-ник пользователя "
-        "(например, @username) или его числовой ID."
+        "🔎 Отправьте Telegram-ник (например, @username) "
+        "или числовой ID."
     )
     await call.answer()
 
@@ -529,6 +518,10 @@ async def search_start(call: CallbackQuery, state: FSMContext):
 @dp.message(AdminForm.search)
 async def search_user(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
+        return
+
+    if not message.text:
+        await message.answer("Отправьте ник или числовой ID текстом.")
         return
 
     query = message.text.strip().lstrip("@")
@@ -548,13 +541,12 @@ async def search_user(message: Message, state: FSMContext):
                 WHERE LOWER(username) = LOWER(?)
                 ORDER BY id DESC LIMIT 10
             """, (query,))
-
         rows = await cursor.fetchall()
 
     await state.clear()
 
     if not rows:
-        await message.answer("Заявки этого пользователя не найдены.")
+        await message.answer("Заявки пользователя не найдены.")
         return
 
     text = "🔎 Результаты поиска:\n\n"
@@ -570,7 +562,7 @@ async def search_user(message: Message, state: FSMContext):
     await message.answer(text)
 
 
-# ---------- НЕПОДХОДЯЩИЕ СООБЩЕНИЯ ----------
+# ---------- ОБРАБОТКА ОСТАЛЬНЫХ СООБЩЕНИЙ ----------
 
 @dp.message()
 async def other_messages(message: Message):
@@ -584,7 +576,7 @@ async def other_messages(message: Message):
 
 async def main():
     if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в переменных Railway.")
+        raise RuntimeError("Не задан BOT_TOKEN в Railway.")
 
     await init_db()
     print("Бот запущен!")
