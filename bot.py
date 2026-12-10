@@ -1,15 +1,13 @@
 
 import asyncio
-import logging
 import os
+import re
 from datetime import datetime
 
 import aiosqlite
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -20,8 +18,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     ReplyKeyboardMarkup,
     KeyboardButton,
+    BotCommand,
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.exceptions import TelegramAPIError
 
 
 # ==================================================
@@ -31,22 +30,21 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 TOKEN = os.getenv("BOT_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "promo_bot.db")
 
+# Два создателя с одинаковыми полными правами
+CREATOR_IDS = {
+    1538418594,
+    920955264,
+}
+
+INITIAL_ADMINS = set(CREATOR_IDS)
+
 if not TOKEN:
-    raise RuntimeError("Не задана переменная BOT_TOKEN")
+    raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
 
-# Два создателя бота
-CREATOR_IDS = {1538418594, 920955264}
-
-ADMIN_IDS = set()
-
-logging.basicConfig(level=logging.INFO)
-
-bot = Bot(
-    token=TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
-
+bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+ADMIN_IDS = set(INITIAL_ADMINS)
 
 
 # ==================================================
@@ -54,17 +52,18 @@ dp = Dispatcher(storage=MemoryStorage())
 # ==================================================
 
 class ApplicationForm(StatesGroup):
-    media = State()
+    photo = State()
     static = State()
     server = State()
 
 
-class RejectForm(StatesGroup):
+class AdminForm(StatesGroup):
     reason = State()
+    search = State()
 
 
 # ==================================================
-# ПРОВЕРКА ПРАВ
+# ПРОВЕРКИ И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ==================================================
 
 def is_creator(user_id: int) -> bool:
@@ -75,6 +74,269 @@ def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS or is_creator(user_id)
 
 
+def now():
+    return datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+
+
+def user_label(username, user_id):
+    return f"@{username}" if username else f"ID: {user_id}"
+
+
+async def get_admin_name(user_id):
+    try:
+        chat = await bot.get_chat(user_id)
+
+        if chat.username:
+            return f"@{chat.username}"
+
+        full_name = " ".join(
+            part for part in (
+                getattr(chat, "first_name", None),
+                getattr(chat, "last_name", None),
+            )
+            if part
+        )
+
+        if full_name:
+            return full_name
+
+    except TelegramAPIError:
+        pass
+
+    return str(user_id)
+
+
+async def update_admins():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("SELECT user_id FROM admins")
+        rows = await cursor.fetchall()
+
+    ADMIN_IDS.clear()
+    ADMIN_IDS.update(INITIAL_ADMINS)
+    ADMIN_IDS.update(row[0] for row in rows)
+
+
+async def notify_creator(text):
+    for creator_id in CREATOR_IDS:
+        try:
+            await bot.send_message(creator_id, text)
+        except TelegramAPIError:
+            pass
+
+
+# ==================================================
+# НАСТРОЙКИ ПРИЁМА ЗАЯВОК
+# ==================================================
+
+async def get_applications_enabled():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            ("applications_enabled",)
+        )
+        row = await cursor.fetchone()
+
+    return row is None or row[0] == "1"
+
+
+async def set_applications_enabled(enabled: bool):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO settings (key, value)
+            VALUES (?, ?)
+            """,
+            ("applications_enabled", "1" if enabled else "0")
+        )
+        await db.commit()
+
+
+# ==================================================
+# РАБОТА С ЗАЯВКАМИ И ИСТОРИЕЙ
+# ==================================================
+
+async def get_application(app_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute(
+            "SELECT * FROM applications WHERE id = ?",
+            (app_id,)
+        )
+
+        return await cursor.fetchone()
+
+
+async def log_action(admin_id, app_id, action, reason=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO action_logs
+            (admin_id, app_id, action, reason, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (admin_id, app_id, action, reason, now())
+        )
+        await db.commit()
+
+
+# ==================================================
+# КЛАВИАТУРЫ ПОЛЬЗОВАТЕЛЕЙ
+# ==================================================
+
+def get_main_keyboard(user_id):
+    keyboard = []
+
+    if is_creator(user_id):
+        keyboard.append([
+            KeyboardButton(text="👑 Панель создателя")
+        ])
+    elif is_admin(user_id):
+        keyboard.append([
+            KeyboardButton(text="🛠 Панель администратора")
+        ])
+
+    keyboard.extend([
+        [KeyboardButton(text="🎟 Новая заявка")],
+        [KeyboardButton(text="📋 Мои заявки")],
+        [KeyboardButton(text="❌ Отмена")],
+    ])
+
+    return ReplyKeyboardMarkup(
+        keyboard=keyboard,
+        resize_keyboard=True
+    )
+
+
+# ==================================================
+# КЛАВИАТУРЫ АДМИН-ПАНЕЛЕЙ
+# ==================================================
+
+def admin_panel_keyboard():
+    buttons = [
+        [InlineKeyboardButton(
+            text="📨 Заявки на рассмотрении",
+            callback_data="panel_applications"
+        )],
+        [InlineKeyboardButton(
+            text="📊 Статистика",
+            callback_data="panel_stats"
+        )],
+        [InlineKeyboardButton(
+            text="🔎 Поиск заявок",
+            callback_data="panel_search"
+        )],
+        [InlineKeyboardButton(
+            text="📜 История действий",
+            callback_data="panel_history"
+        )],
+        [InlineKeyboardButton(
+            text="👮 Администраторы",
+            callback_data="panel_admins"
+        )],
+        [InlineKeyboardButton(
+            text="⬅️ Закрыть панель",
+            callback_data="panel_close"
+        )]
+    ]
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def creator_panel_keyboard():
+    buttons = [
+        [InlineKeyboardButton(
+            text="📨 Заявки на рассмотрении",
+            callback_data="panel_applications"
+        )],
+        [InlineKeyboardButton(
+            text="📊 Статистика",
+            callback_data="panel_stats"
+        )],
+        [InlineKeyboardButton(
+            text="🔎 Поиск заявок",
+            callback_data="panel_search"
+        )],
+        [InlineKeyboardButton(
+            text="📜 История действий",
+            callback_data="panel_history"
+        )],
+        [InlineKeyboardButton(
+            text="👮 Администраторы",
+            callback_data="panel_admins"
+        )],
+        [InlineKeyboardButton(
+            text="⚙️ Управление администраторами",
+            callback_data="panel_manage"
+        )],
+        [InlineKeyboardButton(
+            text="⚙️ Управление приёмом заявок",
+            callback_data="applications_control"
+        )],
+        [InlineKeyboardButton(
+            text="⬅️ Закрыть панель",
+            callback_data="panel_close"
+        )]
+    ]
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_panel_keyboard(user_id):
+    if is_creator(user_id):
+        return creator_panel_keyboard()
+
+    return admin_panel_keyboard()
+
+
+def admin_keyboard(app_id):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Посмотреть заявку",
+                    callback_data=f"view:{app_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Одобрить",
+                    callback_data=f"approve:{app_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отказать",
+                    callback_data=f"reject:{app_id}"
+                )
+            ]
+        ]
+    )
+
+
+def applications_control_keyboard(enabled):
+    button_text = (
+        "🔴 Отключить приём заявок"
+        if enabled
+        else "🟢 Включить приём заявок"
+    )
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=button_text,
+                    callback_data="toggle_applications"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад в панель",
+                    callback_data="back_admin_panel"
+                )
+            ]
+        ]
+    )
+
+
 # ==================================================
 # БАЗА ДАННЫХ
 # ==================================================
@@ -82,55 +344,64 @@ def is_admin(user_id: int) -> bool:
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
 
-        await db.execute("""
+        await db.execute(
+            """
             CREATE TABLE IF NOT EXISTS applications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 username TEXT,
-                media_type TEXT,
-                file_id TEXT,
                 static TEXT,
                 server TEXT,
+                media_type TEXT,
+                file_id TEXT,
                 status TEXT DEFAULT 'На рассмотрении',
-                reason TEXT,
-                created_at TEXT,
-                updated_at TEXT
-            )
-        """)
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS admins (
-                user_id INTEGER PRIMARY KEY
-            )
-        """)
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS action_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                admin_id INTEGER,
-                application_id INTEGER,
-                action TEXT,
                 reason TEXT,
                 created_at TEXT
             )
-        """)
+            """
+        )
 
-        await db.execute("""
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY
+            )
+            """
+        )
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS action_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER NOT NULL,
+                app_id INTEGER,
+                action TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT
+            )
+            """
+        )
+
+        await db.execute(
+            """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
-                value TEXT
+                value TEXT NOT NULL
             )
-        """)
+            """
+        )
 
-        await db.execute("""
+        await db.execute(
+            """
             INSERT OR IGNORE INTO settings (key, value)
             VALUES ('applications_enabled', '1')
-        """)
+            """
+        )
 
-        for creator_id in CREATOR_IDS:
+        for admin_id in INITIAL_ADMINS:
             await db.execute(
                 "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
-                (creator_id,)
+                (admin_id,)
             )
 
         await db.commit()
@@ -138,191 +409,11 @@ async def init_db():
     await update_admins()
 
 
-async def update_admins():
-    global ADMIN_IDS
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("SELECT user_id FROM admins")
-        rows = await cursor.fetchall()
-
-    ADMIN_IDS = {row[0] for row in rows}
-    ADMIN_IDS.update(CREATOR_IDS)
-
-
-async def applications_enabled() -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT value FROM settings
-            WHERE key = 'applications_enabled'
-        """)
-        row = await cursor.fetchone()
-
-    return bool(row and row[0] == "1")
-
-
-async def set_applications_enabled(enabled: bool):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT OR REPLACE INTO settings (key, value)
-            VALUES ('applications_enabled', ?)
-        """, ("1" if enabled else "0",))
-        await db.commit()
-
-
-async def log_action(admin_id, app_id, action, reason=None):
-    now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO action_logs
-            (admin_id, application_id, action, reason, created_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (admin_id, app_id, action, reason, now))
-        await db.commit()
-
-
 # ==================================================
-# КЛАВИАТУРЫ
+# СТАРТ И ПОМОЩЬ
 # ==================================================
 
-def user_keyboard():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🎟 Новая заявка")],
-            [KeyboardButton(text="📋 Мои заявки")],
-            [KeyboardButton(text="❌ Отмена")]
-        ],
-        resize_keyboard=True
-    )
-
-
-def admin_keyboard(app_id: int):
-    builder = InlineKeyboardBuilder()
-
-    builder.button(
-        text="👁 Посмотреть",
-        callback_data=f"app:view:{app_id}"
-    )
-
-    builder.button(
-        text="✅ Одобрить",
-        callback_data=f"app:approve:{app_id}"
-    )
-
-    builder.button(
-        text="❌ Отказать",
-        callback_data=f"app:reject:{app_id}"
-    )
-
-    builder.adjust(1, 2)
-    return builder.as_markup()
-
-
-def admin_panel_keyboard(user_id: int, enabled: bool):
-    builder = InlineKeyboardBuilder()
-
-    builder.button(
-        text="📥 Заявки",
-        callback_data="menu:applications"
-    )
-
-    builder.button(
-        text="📊 Статистика",
-        callback_data="menu:stats"
-    )
-
-    builder.button(
-        text="🔍 Поиск заявок",
-        callback_data="menu:search"
-    )
-
-    builder.button(
-        text="📜 История",
-        callback_data="menu:history"
-    )
-
-    if is_creator(user_id):
-        builder.button(
-            text="👥 Администраторы",
-            callback_data="menu:admins"
-        )
-
-        builder.button(
-            text="🔴 Выключить заявки"
-            if enabled else "🟢 Включить заявки",
-            callback_data="menu:disable"
-            if enabled else "menu:enable"
-        )
-
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def application_list_keyboard(rows):
-    builder = InlineKeyboardBuilder()
-
-    for app_id, status in rows:
-        builder.button(
-            text=f"Заявка №{app_id} — {status}",
-            callback_data=f"app:view:{app_id}"
-        )
-
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-# ==================================================
-# УВЕДОМЛЕНИЯ
-# ==================================================
-
-async def notify_creators(text: str):
-    for creator_id in CREATOR_IDS:
-        try:
-            await bot.send_message(creator_id, text)
-        except Exception as error:
-            logging.warning(
-                "Не удалось уведомить создателя %s: %s",
-                creator_id,
-                error
-            )
-
-
-async def send_application_to_admin(admin_id, app_id, user_id,
-                                    username, media_type, file_id,
-                                    static, server, created_at):
-    username_text = f"@{username}" if username else "не указан"
-
-    caption = (
-        f"📥 <b>Новая заявка №{app_id}</b>\n\n"
-        f"👤 Пользователь: {username_text}\n"
-        f"🆔 ID: <code>{user_id}</code>\n"
-        f"🔢 Статик: <code>{static}</code>\n"
-        f"🌐 Сервер: {server}\n"
-        f"📅 Дата: {created_at}\n\n"
-        f"📌 Статус: На рассмотрении"
-    )
-
-    if media_type == "photo":
-        await bot.send_photo(
-            admin_id,
-            photo=file_id,
-            caption=caption,
-            reply_markup=admin_keyboard(app_id)
-        )
-    else:
-        await bot.send_video(
-            admin_id,
-            video=file_id,
-            caption=caption,
-            reply_markup=admin_keyboard(app_id)
-        )
-
-
-# ==================================================
-# START И ID
-# ==================================================
-
-@dp.message(Command("start"))
+@dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
 
@@ -332,35 +423,51 @@ async def start(message: Message, state: FSMContext):
         "🎟 Здесь вы можете отправить заявку на выплату "
         "за свой промокод и отслеживать её статус.\n\n"
         "📋 Выберите нужный пункт в меню ниже.",
-        reply_markup=user_keyboard()
+        reply_markup=get_main_keyboard(message.from_user.id)
     )
+
+
+@dp.message(Command("help"))
+async def help_command(message: Message):
+    text = (
+        "📚 КОМАНДЫ БОТА\n\n"
+        "/start — главное меню\n"
+        "/new — новая заявка\n"
+        "/my — мои заявки\n"
+        "/cancel — отменить действие\n"
+        "/myid — узнать свой Telegram ID\n"
+        "/help — помощь"
+    )
+
+    if is_admin(message.from_user.id):
+        text += (
+            "\n\n🛠 КОМАНДЫ АДМИНИСТРАТОРА\n"
+            "/admin — панель администратора\n"
+            "/admins — список администраторов\n"
+            "/search — поиск заявок\n"
+            "/history — история действий"
+        )
+
+    if is_creator(message.from_user.id):
+        text += (
+            "\n\n👑 КОМАНДЫ СОЗДАТЕЛЯ\n"
+            "/addadmin ID — добавить администратора\n"
+            "/removeadmin ID — удалить администратора"
+        )
+
+    await message.answer(text)
 
 
 @dp.message(Command("myid"))
 async def myid(message: Message):
     await message.answer(
-        f"Твой Telegram ID: <code>{message.from_user.id}</code>"
+        f"Твой Telegram ID: {message.from_user.id}"
     )
 
 
 # ==================================================
-# НОВАЯ ЗАЯВКА
+# ОТМЕНА
 # ==================================================
-
-@dp.message(F.text == "🎟 Новая заявка")
-async def new_application(message: Message, state: FSMContext):
-    if not await applications_enabled():
-        await message.answer(
-            "⛔ Приём заявок временно отключён."
-        )
-        return
-
-    await state.set_state(ApplicationForm.media)
-
-    await message.answer(
-        "📸 Отправь фотографию или видео, подтверждающее промокод."
-    )
-
 
 @dp.message(Command("cancel"))
 @dp.message(F.text == "❌ Отмена")
@@ -368,97 +475,703 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "❌ Действие отменено.",
-        reply_markup=user_keyboard()
+        "Действие отменено.",
+        reply_markup=get_main_keyboard(message.from_user.id)
     )
 
 
-@dp.message(ApplicationForm.media)
-async def receive_media(message: Message, state: FSMContext):
-    if message.photo:
-        media_type = "photo"
-        file_id = message.photo[-1].file_id
+# ==================================================
+# ОТКРЫТИЕ ПАНЕЛЕЙ
+# ==================================================
 
-    elif message.video:
-        media_type = "video"
-        file_id = message.video.file_id
+@dp.message(F.text == "👑 Панель создателя")
+async def open_creator_panel(message: Message, state: FSMContext):
+    if not is_creator(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
 
+    await state.clear()
+
+    await message.answer(
+        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ\n\n"
+        "Полное управление ботом:",
+        reply_markup=creator_panel_keyboard()
+    )
+
+
+@dp.message(F.text == "🛠 Панель администратора")
+async def open_admin_panel_button(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+
+    await state.clear()
+
+    if is_creator(message.from_user.id):
+        title = "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
     else:
-        await message.answer(
-            "❗ Отправь фотографию или видео."
+        title = "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+
+    await message.answer(
+        title + "\n\nВыбери нужный раздел:",
+        reply_markup=get_panel_keyboard(message.from_user.id)
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_panel_command(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ У тебя нет доступа к панели.")
+        return
+
+    await state.clear()
+
+    if is_creator(message.from_user.id):
+        title = "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
+    else:
+        title = "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+
+    await message.answer(
+        title + "\n\nВыбери нужный раздел:",
+        reply_markup=get_panel_keyboard(message.from_user.id)
+    )
+
+
+@dp.callback_query(F.data == "panel_close")
+async def close_admin_panel(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.delete()
+    await callback.answer("Панель закрыта.")
+
+
+@dp.callback_query(F.data == "back_admin_panel")
+async def back_admin_panel(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ" if is_creator(callback.from_user.id)
+        else "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА",
+        reply_markup=get_panel_keyboard(callback.from_user.id)
+    )
+
+    await callback.answer()
+
+
+# ==================================================
+# УПРАВЛЕНИЕ ПРИЁМОМ ЗАЯВОК
+# ==================================================
+
+@dp.callback_query(F.data == "applications_control")
+async def applications_control(callback: CallbackQuery):
+    if not is_creator(callback.from_user.id):
+        await callback.answer(
+            "⛔ Только создатели могут управлять приёмом заявок.",
+            show_alert=True
         )
         return
 
+    enabled = await get_applications_enabled()
+
+    text = (
+        "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
+        "Пользователи могут отправлять новые заявки."
+        if enabled
+        else
+        "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
+        "Пользователи не могут отправлять новые заявки."
+    )
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=applications_control_keyboard(enabled)
+    )
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "toggle_applications")
+async def toggle_applications(callback: CallbackQuery):
+    if not is_creator(callback.from_user.id):
+        await callback.answer("⛔ Нет доступа.", show_alert=True)
+        return
+
+    enabled = await get_applications_enabled()
+    new_status = not enabled
+
+    await set_applications_enabled(new_status)
+
+    if new_status:
+        text = (
+            "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
+            "Пользователи снова могут отправлять заявки."
+        )
+        answer_text = "Приём заявок включён."
+    else:
+        text = (
+            "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
+            "Новые заявки временно не принимаются."
+        )
+        answer_text = "Приём заявок отключён."
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=applications_control_keyboard(new_status)
+    )
+
+    await callback.answer(answer_text)
+    await notify_creator(answer_text)
+
+
+# ==================================================
+# УПРАВЛЕНИЕ АДМИНИСТРАТОРАМИ
+# ==================================================
+
+@dp.callback_query(F.data == "panel_manage")
+async def panel_manage(callback: CallbackQuery):
+    if not is_creator(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.answer(
+        "⚙️ УПРАВЛЕНИЕ АДМИНИСТРАТОРАМИ\n\n"
+        "Добавить администратора:\n"
+        "/addadmin ID\n\n"
+        "Удалить администратора:\n"
+        "/removeadmin ID\n\n"
+        "Посмотреть список:\n"
+        "/admins"
+    )
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "panel_admins")
+async def panel_admins(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    lines = ["👮 АДМИНИСТРАТОРЫ БОТА:\n"]
+
+    for admin_id in sorted(ADMIN_IDS):
+        name = await get_admin_name(admin_id)
+
+        if is_creator(admin_id):
+            lines.append(f"👑 {name} — создатель")
+        else:
+            lines.append(f"🛡 {name}")
+
+    await callback.message.answer("\n".join(lines))
+    await callback.answer()
+
+
+@dp.message(Command("admins"))
+async def admins_list(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+
+    lines = ["👮 Администраторы бота:\n"]
+
+    for admin_id in sorted(ADMIN_IDS):
+        name = await get_admin_name(admin_id)
+
+        if is_creator(admin_id):
+            lines.append(f"👑 {name} — создатель")
+        else:
+            lines.append(f"🛡 {name}")
+
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("addadmin"))
+async def add_admin(message: Message):
+    if not is_creator(message.from_user.id):
+        await message.answer("⛔ Команда доступна только создателям.")
+        return
+
+    parts = (message.text or "").split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer(
+            "Использование:\n/addadmin ID\n\n"
+            "Пример: /addadmin 123456789"
+        )
+        return
+
+    new_id = int(parts[1])
+
+    if new_id in ADMIN_IDS:
+        await message.answer("Этот пользователь уже администратор.")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
+            (new_id,)
+        )
+        await db.commit()
+
+    await update_admins()
+
+    await message.answer(f"✅ Администратор {new_id} добавлен.")
+
+    try:
+        await bot.send_message(
+            new_id,
+            "🛡 Тебя добавили в администраторы бота.\n"
+            "Напиши /start, чтобы открыть меню."
+        )
+    except TelegramAPIError:
+        await message.answer(
+            "Пользователь должен сначала открыть бота и нажать /start."
+        )
+
+    await log_action(
+        message.from_user.id,
+        None,
+        f"Добавлен администратор {new_id}"
+    )
+
+
+@dp.message(Command("removeadmin"))
+async def remove_admin(message: Message):
+    if not is_creator(message.from_user.id):
+        await message.answer("⛔ Команда доступна только создателям.")
+        return
+
+    parts = (message.text or "").split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer(
+            "Использование:\n/removeadmin ID\n\n"
+            "Пример: /removeadmin 123456789"
+        )
+        return
+
+    remove_id = int(parts[1])
+
+    if is_creator(remove_id):
+        await message.answer("Нельзя удалить создателя бота.")
+        return
+
+    if remove_id not in ADMIN_IDS:
+        await message.answer("Этот пользователь не является администратором.")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM admins WHERE user_id = ?",
+            (remove_id,)
+        )
+        await db.commit()
+
+    await update_admins()
+
+    await message.answer(f"✅ Администратор {remove_id} удалён.")
+
+    try:
+        await bot.send_message(
+            remove_id,
+            "ℹ️ Твои права администратора бота были сняты."
+        )
+    except TelegramAPIError:
+        pass
+
+    await log_action(
+        message.from_user.id,
+        None,
+        f"Удалён администратор {remove_id}"
+    )
+
+
+# ==================================================
+# СТАТИСТИКА
+# ==================================================
+
+async def get_statistics():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT status, COUNT(*)
+            FROM applications
+            GROUP BY status
+            """
+        )
+        rows = await cursor.fetchall()
+
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM applications"
+        )
+        total = (await cursor.fetchone())[0]
+
+    stats = {status: count for status, count in rows}
+
+    return (
+        total,
+        stats.get("На рассмотрении", 0),
+        stats.get("Одобрена", 0),
+        stats.get("Отклонена", 0)
+    )
+
+
+@dp.callback_query(F.data == "panel_stats")
+async def panel_stats(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    total, pending, approved, rejected = await get_statistics()
+
+    await callback.message.answer(
+        "📊 СТАТИСТИКА\n\n"
+        f"📨 Всего заявок: {total}\n"
+        f"⏳ На рассмотрении: {pending}\n"
+        f"✅ Одобрено: {approved}\n"
+        f"❌ Отклонено: {rejected}"
+    )
+
+    await callback.answer()
+
+
+# ==================================================
+# ЗАЯВКИ НА РАССМОТРЕНИИ
+# ==================================================
+
+@dp.callback_query(F.data == "panel_applications")
+async def panel_applications(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute(
+            """
+            SELECT *
+            FROM applications
+            WHERE status = ?
+            ORDER BY id DESC
+            LIMIT 10
+            """,
+            ("На рассмотрении",)
+        )
+        rows = await cursor.fetchall()
+
+    if not rows:
+        await callback.message.answer("📭 Нет заявок на рассмотрении.")
+        await callback.answer()
+        return
+
+    await callback.message.answer(
+        f"📨 Заявки на рассмотрении: {len(rows)}"
+    )
+
+    for row in rows:
+        caption = (
+            f"📋 Заявка №{row['id']}\n\n"
+            f"👤 Пользователь: {user_label(row['username'], row['user_id'])}\n"
+            f"🔢 Статик: {row['static']}\n"
+            f"🌐 Сервер: {row['server']}\n"
+            f"📅 Дата: {row['created_at']}\n"
+            f"📌 Статус: {row['status']}"
+        )
+
+        try:
+            if row["media_type"] == "photo":
+                await bot.send_photo(
+                    callback.from_user.id,
+                    row["file_id"],
+                    caption=caption,
+                    reply_markup=admin_keyboard(row["id"])
+                )
+            else:
+                await bot.send_video(
+                    callback.from_user.id,
+                    row["file_id"],
+                    caption=caption,
+                    reply_markup=admin_keyboard(row["id"])
+                )
+
+        except TelegramAPIError:
+            await callback.message.answer(
+                f"Не удалось отправить заявку №{row['id']}."
+            )
+
+    await callback.answer()
+
+
+# ==================================================
+# ПОИСК ЗАЯВОК
+# ==================================================
+
+@dp.callback_query(F.data == "panel_search")
+async def panel_search(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.set_state(AdminForm.search)
+
+    await callback.message.answer(
+        "🔎 Введи номер заявки, статик или Telegram ID пользователя.\n\n"
+        "Для отмены отправь /cancel."
+    )
+
+    await callback.answer()
+
+
+@dp.message(Command("search"))
+async def search_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+
+    await state.clear()
+    await state.set_state(AdminForm.search)
+
+    await message.answer(
+        "🔎 Введи номер заявки, статик или Telegram ID пользователя.\n\n"
+        "Для отмены отправь /cancel."
+    )
+
+
+@dp.message(AdminForm.search)
+async def search_application(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+
+    query = message.text.strip() if message.text else ""
+
+    if not query:
+        await message.answer("Введи текст для поиска.")
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+
+        if query.isdigit():
+            cursor = await db.execute(
+                """
+                SELECT *
+                FROM applications
+                WHERE id = ? OR static = ? OR user_id = ?
+                ORDER BY id DESC
+                LIMIT 10
+                """,
+                (int(query), query, int(query))
+            )
+        else:
+            cursor = await db.execute(
+                """
+                SELECT *
+                FROM applications
+                WHERE static = ?
+                ORDER BY id DESC
+                LIMIT 10
+                """,
+                (query,)
+            )
+
+        rows = await cursor.fetchall()
+
+    await state.clear()
+
+    if not rows:
+        await message.answer("Ничего не найдено.")
+        return
+
+    for row in rows:
+        await message.answer(
+            f"📋 Заявка №{row['id']}\n"
+            f"Пользователь: {row['user_id']}\n"
+            f"Статик: {row['static']}\n"
+            f"Сервер: {row['server']}\n"
+            f"Статус: {row['status']}",
+            reply_markup=(
+                admin_keyboard(row["id"])
+                if row["status"] == "На рассмотрении"
+                else None
+            )
+        )
+
+
+# ==================================================
+# ИСТОРИЯ ДЕЙСТВИЙ
+# ==================================================
+
+async def get_action_history():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT admin_id, app_id, action, reason, created_at
+            FROM action_logs
+            ORDER BY id DESC
+            LIMIT 20
+            """
+        )
+        return await cursor.fetchall()
+
+
+def format_history(rows):
+    if not rows:
+        return "📜 История действий пока пуста."
+
+    text = "📜 ИСТОРИЯ ДЕЙСТВИЙ\n\n"
+
+    for admin_id, app_id, action, reason, created_at in rows:
+        text += (
+            f"👮 Администратор: {admin_id}\n"
+            f"📋 Заявка: {app_id if app_id else '—'}\n"
+            f"Действие: {action}\n"
+            f"📅 Дата: {created_at}\n"
+        )
+
+        if reason:
+            text += f"Причина: {reason}\n"
+
+        text += "\n"
+
+    return text
+
+
+@dp.callback_query(F.data == "panel_history")
+async def panel_history(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    rows = await get_action_history()
+    await callback.message.answer(format_history(rows))
+    await callback.answer()
+
+
+@dp.message(Command("history"))
+async def action_history(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+
+    rows = await get_action_history()
+    await message.answer(format_history(rows))
+
+
+# ==================================================
+# НОВАЯ ЗАЯВКА
+# ==================================================
+
+@dp.message(Command("new"))
+@dp.message(F.text == "🎟 Новая заявка")
+async def new_application(message: Message, state: FSMContext):
+    enabled = await get_applications_enabled()
+
+    if not enabled:
+        await message.answer(
+            "⛔ Приём заявок временно отключён.\n\n"
+            "Попробуй отправить заявку позже."
+        )
+        return
+
+    await state.clear()
+    await state.set_state(ApplicationForm.photo)
+
+    await message.answer("📷 Отправь фото или видео подтверждения.")
+
+
+@dp.message(ApplicationForm.photo, F.photo)
+async def receive_photo(message: Message, state: FSMContext):
     await state.update_data(
-        media_type=media_type,
-        file_id=file_id
+        media_type="photo",
+        file_id=message.photo[-1].file_id
     )
 
     await state.set_state(ApplicationForm.static)
+    await message.answer("🔢 Введи свой статик (только цифры).")
 
-    await message.answer(
-        "🔢 Отправь свой статик. Только цифры."
+
+@dp.message(ApplicationForm.photo, F.video)
+async def receive_video(message: Message, state: FSMContext):
+    await state.update_data(
+        media_type="video",
+        file_id=message.video.file_id
     )
+
+    await state.set_state(ApplicationForm.static)
+    await message.answer("🔢 Введи свой статик (только цифры).")
+
+
+@dp.message(ApplicationForm.photo)
+async def invalid_media(message: Message):
+    await message.answer("Отправь именно фото или видео.")
 
 
 @dp.message(ApplicationForm.static)
 async def receive_static(message: Message, state: FSMContext):
-    static = (message.text or "").strip()
+    static = message.text.strip() if message.text else ""
 
-    if not static.isdigit():
-        await message.answer(
-            "❗ Статик должен содержать только цифры."
-        )
+    if not re.fullmatch(r"\d+", static):
+        await message.answer("Статик должен содержать только цифры.")
         return
 
     await state.update_data(static=static)
     await state.set_state(ApplicationForm.server)
 
-    await message.answer(
-        "🌐 Напиши название своего сервера."
-    )
+    await message.answer("🌐 Напиши название сервера.")
 
 
 @dp.message(ApplicationForm.server)
 async def receive_server(message: Message, state: FSMContext):
-    server = (message.text or "").strip()
+    enabled = await get_applications_enabled()
 
-    if not server:
-        await message.answer("❗ Напиши название сервера.")
-        return
-
-    if not await applications_enabled():
+    if not enabled:
         await state.clear()
         await message.answer(
-            "⛔ Приём заявок отключён.",
-            reply_markup=user_keyboard()
+            "⛔ Приём заявок отключён.\n\n"
+            "Твоя незавершённая заявка отменена. Попробуй позже."
         )
+        return
+
+    server = message.text.strip() if message.text else ""
+
+    if not server:
+        await message.answer("Напиши название сервера.")
         return
 
     data = await state.get_data()
 
     user_id = message.from_user.id
-    username = message.from_user.username or ""
-    now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    username = message.from_user.username
+    created_at = now()
 
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO applications (
-                user_id, username, media_type, file_id,
-                static, server, status, created_at, updated_at
+        cursor = await db.execute(
+            """
+            INSERT INTO applications
+            (
+                user_id, username, static, server,
+                media_type, file_id, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id,
-            username,
-            data["media_type"],
-            data["file_id"],
-            data["static"],
-            server,
-            "На рассмотрении",
-            now,
-            now
-        ))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                username,
+                data["static"],
+                server,
+                data["media_type"],
+                data["file_id"],
+                "На рассмотрении",
+                created_at
+            )
+        )
 
         app_id = cursor.lastrowid
         await db.commit()
@@ -466,33 +1179,44 @@ async def receive_server(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        f"✅ Заявка №{app_id} отправлена!\n\n"
-        "Ожидай решения администратора.",
-        reply_markup=user_keyboard()
+        f"✅ Заявка №{app_id} отправлена администрации!\n\n"
+        "Ожидай решения.",
+        reply_markup=get_main_keyboard(user_id)
     )
 
-    for admin_id in sorted(ADMIN_IDS):
-        try:
-            await send_application_to_admin(
-                admin_id,
-                app_id,
-                user_id,
-                username,
-                data["media_type"],
-                data["file_id"],
-                data["static"],
-                server,
-                now
-            )
-        except Exception as error:
-            logging.warning(
-                "Ошибка отправки заявки админу %s: %s",
-                admin_id,
-                error
-            )
+    caption = (
+        f"📨 НОВАЯ ЗАЯВКА №{app_id}\n\n"
+        f"👤 Пользователь: {user_label(username, user_id)}\n"
+        f"🔢 Статик: {data['static']}\n"
+        f"🌐 Сервер: {server}\n"
+        f"📅 Дата: {created_at}\n"
+        f"📌 Статус: На рассмотрении"
+    )
 
-    await notify_creators(
-        f"📥 Поступила новая заявка №{app_id}."
+    for admin_id in list(ADMIN_IDS):
+        try:
+            if data["media_type"] == "photo":
+                await bot.send_photo(
+                    admin_id,
+                    data["file_id"],
+                    caption=caption,
+                    reply_markup=admin_keyboard(app_id)
+                )
+            else:
+                await bot.send_video(
+                    admin_id,
+                    data["file_id"],
+                    caption=caption,
+                    reply_markup=admin_keyboard(app_id)
+                )
+        except TelegramAPIError:
+            pass
+
+    await notify_creator(
+        f"📨 Создана новая заявка №{app_id}\n"
+        f"Пользователь: {user_label(username, user_id)}\n"
+        f"Статик: {data['static']}\n"
+        f"Сервер: {server}"
     )
 
 
@@ -500,36 +1224,41 @@ async def receive_server(message: Message, state: FSMContext):
 # МОИ ЗАЯВКИ
 # ==================================================
 
+@dp.message(Command("my"))
 @dp.message(F.text == "📋 Мои заявки")
 async def my_applications(message: Message):
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT id, static, server, status, reason, created_at
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute(
+            """
+            SELECT *
             FROM applications
             WHERE user_id = ?
             ORDER BY id DESC
-            LIMIT 20
-        """, (message.from_user.id,))
+            LIMIT 10
+            """,
+            (message.from_user.id,)
+        )
 
         rows = await cursor.fetchall()
 
     if not rows:
-        await message.answer("📋 У тебя пока нет заявок.")
+        await message.answer("У тебя пока нет заявок.")
         return
 
-    text = "📋 <b>Твои заявки:</b>\n\n"
+    text = "📋 Твои последние заявки:\n\n"
 
-    for app_id, static, server, status, reason, created_at in rows:
+    for row in rows:
         text += (
-            f"🆔 Заявка №{app_id}\n"
-            f"🔢 Статик: <code>{static}</code>\n"
-            f"🌐 Сервер: {server}\n"
-            f"📌 Статус: {status}\n"
-            f"📅 Дата: {created_at}\n"
+            f"Заявка №{row['id']}\n"
+            f"Статик: {row['static']}\n"
+            f"Сервер: {row['server']}\n"
+            f"Статус: {row['status']}\n"
         )
 
-        if reason:
-            text += f"💬 Причина отказа: {reason}\n"
+        if row["reason"]:
+            text += f"Причина отказа: {row['reason']}\n"
 
         text += "\n"
 
@@ -537,219 +1266,40 @@ async def my_applications(message: Message):
 
 
 # ==================================================
-# АДМИН-ПАНЕЛЬ
-# ==================================================
-
-@dp.message(Command("admin"))
-async def admin_panel(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer(
-            "⛔ У тебя нет доступа к админ-панели."
-        )
-        return
-
-    enabled = await applications_enabled()
-
-    role = (
-        "👑 Создатель"
-        if is_creator(message.from_user.id)
-        else "🛡 Администратор"
-    )
-
-    await message.answer(
-        "⚙️ <b>ПАНЕЛЬ УПРАВЛЕНИЯ</b>\n\n"
-        f"{role}\n"
-        f"📥 Приём заявок: "
-        f"{'🟢 Включён' if enabled else '🔴 Выключен'}\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=admin_panel_keyboard(
-            message.from_user.id,
-            enabled
-        )
-    )
-
-
-# ==================================================
-# КНОПКИ АДМИН-ПАНЕЛИ
-# ==================================================
-
-@dp.callback_query(F.data.startswith("menu:"))
-async def admin_menu_callback(callback: CallbackQuery):
-    user_id = callback.from_user.id
-
-    if not is_admin(user_id):
-        await callback.answer("Нет доступа!", show_alert=True)
-        return
-
-    action = callback.data.split(":")[1]
-
-    if action in ("enable", "disable"):
-        if not is_creator(user_id):
-            await callback.answer(
-                "Только создатель может менять настройки.",
-                show_alert=True
-            )
-            return
-
-        enabled = action == "enable"
-        await set_applications_enabled(enabled)
-
-        await callback.message.edit_reply_markup(
-            reply_markup=admin_panel_keyboard(user_id, enabled)
-        )
-
-        await callback.answer(
-            "Приём заявок включён."
-            if enabled else "Приём заявок выключен."
-        )
-
-        await callback.message.answer(
-            "🟢 Приём заявок включён."
-            if enabled else "🔴 Приём заявок выключен."
-        )
-
-    elif action == "stats":
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT
-                    COUNT(*),
-                    SUM(CASE WHEN status = 'На рассмотрении' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN status = 'Одобрена' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN status = 'Отклонена' THEN 1 ELSE 0 END)
-                FROM applications
-            """)
-            total, pending, approved, rejected = await cursor.fetchone()
-
-        await callback.message.answer(
-            "📊 <b>СТАТИСТИКА</b>\n\n"
-            f"Всего: {total or 0}\n"
-            f"На рассмотрении: {pending or 0}\n"
-            f"Одобрено: {approved or 0}\n"
-            f"Отклонено: {rejected or 0}"
-        )
-
-    elif action == "admins":
-        if not is_creator(user_id):
-            await callback.answer(
-                "Раздел доступен только создателям.",
-                show_alert=True
-            )
-            return
-
-        await update_admins()
-
-        text = "👥 <b>АДМИНИСТРАТОРЫ</b>\n\n"
-
-        for admin_id in sorted(ADMIN_IDS):
-            role = (
-                "👑 Создатель"
-                if is_creator(admin_id)
-                else "🛡 Администратор"
-            )
-
-            text += (
-                f"{role}\n"
-                f"ID: <code>{admin_id}</code>\n\n"
-            )
-
-        text += (
-            "Добавить: /addadmin ID\n"
-            "Удалить: /removeadmin ID"
-        )
-
-        await callback.message.answer(text)
-
-    elif action == "history":
-        await send_history(callback.message)
-
-    elif action == "search":
-        await callback.message.answer(
-            "🔍 Поиск заявок:\n\n"
-            "/search ID_заявки\n"
-            "/search статик\n"
-            "/search Telegram_ID"
-        )
-
-    elif action == "applications":
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT id, status
-                FROM applications
-                ORDER BY id DESC
-                LIMIT 20
-            """)
-            rows = await cursor.fetchall()
-
-        if not rows:
-            await callback.message.answer("📥 Заявок пока нет.")
-        else:
-            await callback.message.answer(
-                "📥 <b>Последние заявки:</b>\nВыбери заявку:",
-                reply_markup=application_list_keyboard(rows)
-            )
-
-    await callback.answer()
-
-
-# ==================================================
 # ПРОСМОТР ЗАЯВКИ
 # ==================================================
 
-@dp.callback_query(F.data.startswith("app:view:"))
+@dp.callback_query(F.data.startswith("view:"))
 async def view_application(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
     try:
-        app_id = int(callback.data.split(":")[2])
-    except ValueError:
-        await callback.answer("Некорректный номер заявки.")
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Неверный номер заявки.", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT user_id, username, media_type, file_id,
-                   static, server, status, reason, created_at
-            FROM applications
-            WHERE id = ?
-        """, (app_id,))
-        row = await cursor.fetchone()
+    row = await get_application(app_id)
 
     if not row:
         await callback.answer("Заявка не найдена.", show_alert=True)
         return
 
-    user_id, username, media_type, file_id, static, server, status, reason, created_at = row
-
-    username_text = f"@{username}" if username else "не указан"
-
     text = (
-        f"📄 <b>Заявка №{app_id}</b>\n\n"
-        f"👤 Пользователь: {username_text}\n"
-        f"🆔 ID: <code>{user_id}</code>\n"
-        f"🔢 Статик: <code>{static}</code>\n"
-        f"🌐 Сервер: {server}\n"
-        f"📌 Статус: {status}\n"
-        f"📅 Дата: {created_at}\n"
+        f"📋 Заявка №{row['id']}\n\n"
+        f"Пользователь: {user_label(row['username'], row['user_id'])}\n"
+        f"Статик: {row['static']}\n"
+        f"Сервер: {row['server']}\n"
+        f"Статус: {row['status']}\n"
+        f"Создана: {row['created_at']}"
     )
 
-    if reason:
-        text += f"💬 Причина: {reason}\n"
+    if row["reason"]:
+        text += f"\nПричина отказа: {row['reason']}"
 
     await callback.message.answer(text)
-
-    if media_type == "photo":
-        await callback.message.answer_photo(file_id)
-    else:
-        await callback.message.answer_video(file_id)
-
-    if status == "На рассмотрении":
-        await callback.message.answer(
-            "Управление заявкой:",
-            reply_markup=admin_keyboard(app_id)
-        )
-
     await callback.answer()
 
 
@@ -757,187 +1307,142 @@ async def view_application(callback: CallbackQuery):
 # ОДОБРЕНИЕ ЗАЯВКИ
 # ==================================================
 
-@dp.callback_query(F.data.startswith("app:approve:"))
+@dp.callback_query(F.data.startswith("approve:"))
 async def approve_application(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
     try:
-        app_id = int(callback.data.split(":")[2])
-    except ValueError:
-        await callback.answer("Некорректный номер заявки.")
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Неверный номер заявки.", show_alert=True)
         return
 
-    now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    row = await get_application(app_id)
+
+    if not row:
+        await callback.answer("Заявка не найдена.", show_alert=True)
+        return
+
+    if row["status"] != "На рассмотрении":
+        await callback.answer("Заявка уже обработана.", show_alert=True)
+        return
 
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT user_id, status
-            FROM applications
-            WHERE id = ?
-        """, (app_id,))
-        row = await cursor.fetchone()
-
-        if not row:
-            await callback.answer("Заявка не найдена.", show_alert=True)
-            return
-
-        user_id, status = row
-
-        if status != "На рассмотрении":
-            await callback.answer(
-                "Заявка уже обработана.",
-                show_alert=True
-            )
-            return
-
-        cursor = await db.execute("""
+        cursor = await db.execute(
+            """
             UPDATE applications
-            SET status = 'Одобрена', updated_at = ?
-            WHERE id = ? AND status = 'На рассмотрении'
-        """, (now, app_id))
+            SET status = ?, reason = NULL
+            WHERE id = ? AND status = ?
+            """,
+            ("Одобрена", app_id, "На рассмотрении")
+        )
+
+        await db.commit()
 
         if cursor.rowcount == 0:
             await callback.answer("Заявка уже обработана.", show_alert=True)
             return
 
-        await db.commit()
+    await log_action(callback.from_user.id, app_id, "Одобрена")
 
-    await log_action(
-        callback.from_user.id,
-        app_id,
-        "Одобрена"
-    )
+    admin_name = await get_admin_name(callback.from_user.id)
 
     try:
         await bot.send_message(
-            user_id,
-            f"✅ Твоя заявка №{app_id} одобрена!\n\n"
-            "Ожидай дальнейших инструкций по выплате."
+            row["user_id"],
+            f"✅ Твоя заявка №{app_id} одобрена администрацией!"
         )
-    except Exception as error:
-        logging.warning("Не удалось уведомить пользователя: %s", error)
-
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
+    except TelegramAPIError:
         pass
 
-    await callback.answer("Заявка одобрена.")
-    await callback.message.answer(
-        f"✅ Заявка №{app_id} одобрена."
+    await notify_creator(
+        f"✅ Заявка №{app_id} одобрена.\n"
+        f"Администратор: {admin_name}\n"
+        f"Пользователь: {row['user_id']}"
     )
 
-    await notify_creators(
-        f"✅ Заявка №{app_id} одобрена администратором "
-        f"{callback.from_user.id}."
-    )
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Заявка одобрена.")
 
 
 # ==================================================
 # ОТКАЗ ОТ ЗАЯВКИ
 # ==================================================
 
-@dp.callback_query(F.data.startswith("app:reject:"))
-async def reject_application_start(
-    callback: CallbackQuery,
-    state: FSMContext
-):
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject_application(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
     try:
-        app_id = int(callback.data.split(":")[2])
-    except ValueError:
-        await callback.answer("Некорректный номер заявки.")
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Неверный номер заявки.", show_alert=True)
         return
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT status FROM applications WHERE id = ?",
-            (app_id,)
-        )
-        row = await cursor.fetchone()
+    row = await get_application(app_id)
 
     if not row:
         await callback.answer("Заявка не найдена.", show_alert=True)
         return
 
-    if row[0] != "На рассмотрении":
-        await callback.answer(
-            "Заявка уже обработана.",
-            show_alert=True
-        )
+    if row["status"] != "На рассмотрении":
+        await callback.answer("Заявка уже обработана.", show_alert=True)
         return
 
+    await state.clear()
     await state.update_data(app_id=app_id)
-    await state.set_state(RejectForm.reason)
+    await state.set_state(AdminForm.reason)
 
     await callback.message.answer(
-        f"✍️ Напиши причину отказа для заявки №{app_id}.\n"
-        "Для отмены напиши /cancel."
+        f"Напиши причину отказа для заявки №{app_id}.\n\n"
+        "Для отмены отправь /cancel."
     )
 
     await callback.answer()
 
 
-@dp.message(RejectForm.reason)
-async def reject_application_finish(
-    message: Message,
-    state: FSMContext
-):
+@dp.message(AdminForm.reason)
+async def reject_reason(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         await state.clear()
-        await message.answer("⛔ Нет доступа.")
         return
 
-    reason = (message.text or "").strip()
+    reason = message.text.strip() if message.text else ""
 
     if not reason:
-        await message.answer("Напиши текстовую причину отказа.")
+        await message.answer("Напиши причину текстом.")
         return
 
     data = await state.get_data()
     app_id = data["app_id"]
 
-    now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    row = await get_application(app_id)
+
+    if not row or row["status"] != "На рассмотрении":
+        await state.clear()
+        await message.answer("Заявка уже обработана или не найдена.")
+        return
 
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT user_id, status
-            FROM applications
-            WHERE id = ?
-        """, (app_id,))
-        row = await cursor.fetchone()
-
-        if not row:
-            await state.clear()
-            await message.answer("Заявка не найдена.")
-            return
-
-        user_id, status = row
-
-        if status != "На рассмотрении":
-            await state.clear()
-            await message.answer("Заявка уже обработана.")
-            return
-
-        cursor = await db.execute("""
+        cursor = await db.execute(
+            """
             UPDATE applications
-            SET status = 'Отклонена',
-                reason = ?,
-                updated_at = ?
-            WHERE id = ? AND status = 'На рассмотрении'
-        """, (reason, now, app_id))
+            SET status = ?, reason = ?
+            WHERE id = ? AND status = ?
+            """,
+            ("Отклонена", reason, app_id, "На рассмотрении")
+        )
+
+        await db.commit()
 
         if cursor.rowcount == 0:
             await state.clear()
             await message.answer("Заявка уже обработана.")
             return
-
-        await db.commit()
 
     await log_action(
         message.from_user.id,
@@ -946,238 +1451,41 @@ async def reject_application_finish(
         reason
     )
 
-    await state.clear()
+    admin_name = await get_admin_name(message.from_user.id)
 
     try:
         await bot.send_message(
-            user_id,
+            row["user_id"],
             f"❌ Твоя заявка №{app_id} отклонена.\n\n"
             f"Причина: {reason}\n\n"
             "Ты можешь отправить новую заявку."
         )
-    except Exception as error:
-        logging.warning("Не удалось уведомить пользователя: %s", error)
+    except TelegramAPIError:
+        pass
 
-    await message.answer(
-        f"❌ Заявка №{app_id} отклонена."
-    )
-
-    await notify_creators(
+    await notify_creator(
         f"❌ Заявка №{app_id} отклонена.\n"
-        f"Администратор: {message.from_user.id}\n"
+        f"Администратор: {admin_name}\n"
         f"Причина: {reason}"
     )
 
-
-# ==================================================
-# АДМИНИСТРАТОРЫ
-# ==================================================
-
-@dp.message(Command("admins"))
-async def list_admins(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ Нет доступа.")
-        return
-
-    await update_admins()
-
-    text = "👥 <b>АДМИНИСТРАТОРЫ</b>\n\n"
-
-    for admin_id in sorted(ADMIN_IDS):
-        role = (
-            "👑 Создатель"
-            if is_creator(admin_id)
-            else "🛡 Администратор"
-        )
-
-        text += f"{role}\nID: <code>{admin_id}</code>\n\n"
-
-    await message.answer(text)
-
-
-@dp.message(Command("addadmin"))
-async def add_admin(message: Message):
-    if not is_creator(message.from_user.id):
-        await message.answer("⛔ Только создатель может добавлять администраторов.")
-        return
-
-    args = (message.text or "").split()
-
-    if len(args) != 2 or not args[1].isdigit():
-        await message.answer("Использование: /addadmin ID")
-        return
-
-    new_admin_id = int(args[1])
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
-            (new_admin_id,)
-        )
-        await db.commit()
-
-    await update_admins()
-
-    await message.answer(
-        f"✅ ID <code>{new_admin_id}</code> добавлен в администраторы."
-    )
-
-    try:
-        await bot.send_message(
-            new_admin_id,
-            "🛡 Тебя добавили в администраторы. Напиши /start."
-        )
-    except Exception:
-        pass
-
-
-@dp.message(Command("removeadmin"))
-async def remove_admin(message: Message):
-    if not is_creator(message.from_user.id):
-        await message.answer("⛔ Только создатель может удалять администраторов.")
-        return
-
-    args = (message.text or "").split()
-
-    if len(args) != 2 or not args[1].isdigit():
-        await message.answer("Использование: /removeadmin ID")
-        return
-
-    admin_id = int(args[1])
-
-    if admin_id in CREATOR_IDS:
-        await message.answer("⛔ Нельзя удалить создателя.")
-        return
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "DELETE FROM admins WHERE user_id = ?",
-            (admin_id,)
-        )
-        await db.commit()
-
-    await update_admins()
-
-    await message.answer(
-        f"✅ Администратор <code>{admin_id}</code> удалён."
-    )
-
-    try:
-        await bot.send_message(
-            admin_id,
-            "ℹ️ Твои права администратора сняты."
-        )
-    except Exception:
-        pass
+    await message.answer(f"Заявка №{app_id} отклонена.")
+    await state.clear()
 
 
 # ==================================================
-# ПОИСК
+# КОМАНДЫ TELEGRAM
 # ==================================================
 
-@dp.message(Command("search"))
-async def search_application(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ Нет доступа.")
-        return
-
-    args = (message.text or "").split(maxsplit=1)
-
-    if len(args) != 2:
-        await message.answer(
-            "Использование:\n"
-            "/search ID_заявки\n"
-            "/search статик\n"
-            "/search Telegram_ID"
-        )
-        return
-
-    query = args[1].strip()
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT id, user_id, username, static, server,
-                   status, reason, created_at
-            FROM applications
-            WHERE CAST(id AS TEXT) = ?
-               OR CAST(user_id AS TEXT) = ?
-               OR static = ?
-            ORDER BY id DESC
-            LIMIT 20
-        """, (query, query, query))
-
-        rows = await cursor.fetchall()
-
-    if not rows:
-        await message.answer("🔍 Ничего не найдено.")
-        return
-
-    text = "🔍 <b>Результаты поиска:</b>\n\n"
-
-    for row in rows:
-        app_id, user_id, username, static, server, status, reason, created_at = row
-
-        text += (
-            f"🆔 Заявка №{app_id}\n"
-            f"👤 Пользователь: @{username or 'не указан'}\n"
-            f"Telegram ID: <code>{user_id}</code>\n"
-            f"🔢 Статик: <code>{static}</code>\n"
-            f"🌐 Сервер: {server}\n"
-            f"📌 Статус: {status}\n"
-            f"📅 Дата: {created_at}\n"
-        )
-
-        if reason:
-            text += f"💬 Причина: {reason}\n"
-
-        text += "\n"
-
-    await message.answer(text)
-
-
-# ==================================================
-# ИСТОРИЯ
-# ==================================================
-
-async def send_history(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT admin_id, application_id, action, reason, created_at
-            FROM action_logs
-            ORDER BY id DESC
-            LIMIT 20
-        """)
-        rows = await cursor.fetchall()
-
-    if not rows:
-        await message.answer("📜 История пока пуста.")
-        return
-
-    text = "📜 <b>ИСТОРИЯ ДЕЙСТВИЙ</b>\n\n"
-
-    for admin_id, app_id, action, reason, created_at in rows:
-        text += (
-            f"👤 Администратор: <code>{admin_id}</code>\n"
-            f"🆔 Заявка: №{app_id}\n"
-            f"⚙️ Действие: {action}\n"
-            f"📅 Дата: {created_at}\n"
-        )
-
-        if reason:
-            text += f"💬 Причина: {reason}\n"
-
-        text += "\n"
-
-    await message.answer(text)
-
-
-@dp.message(Command("history"))
-async def history_command(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ Нет доступа.")
-        return
-
-    await send_history(message)
+async def setup_commands():
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="new", description="Новая заявка"),
+        BotCommand(command="my", description="Мои заявки"),
+        BotCommand(command="cancel", description="Отменить действие"),
+        BotCommand(command="myid", description="Мой Telegram ID"),
+        BotCommand(command="help", description="Помощь"),
+    ])
 
 
 # ==================================================
@@ -1186,9 +1494,9 @@ async def history_command(message: Message):
 
 async def main():
     await init_db()
+    await setup_commands()
 
-    logging.info("Бот запущен.")
-    logging.info("Создатели: %s", sorted(CREATOR_IDS))
+    print("Бот запущен!")
 
     await dp.start_polling(bot)
 
