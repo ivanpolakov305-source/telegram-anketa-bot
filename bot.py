@@ -1,6 +1,7 @@
 
 import asyncio
 import os
+import uuid
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
@@ -18,7 +19,9 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 
 TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = 1538418594
+
+# Сюда позже добавим ID других администраторов
+ADMIN_IDS = {1538418594}
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
@@ -30,6 +33,9 @@ bot = Bot(
 
 dp = Dispatcher(storage=MemoryStorage())
 
+# Временное хранилище анкет
+applications = {}
+
 
 class Form(StatesGroup):
     photo = State()
@@ -37,20 +43,22 @@ class Form(StatesGroup):
     server = State()
 
 
-def review_keyboard():
+class RejectForm(StatesGroup):
+    reason = State()
+
+
+def review_keyboard(app_id):
     return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ Выдано",
-                    callback_data="status:issued"
-                ),
-                InlineKeyboardButton(
-                    text="❌ Отказ",
-                    callback_data="status:rejected"
-                )
-            ]
-        ]
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="✅ Выдать",
+                callback_data=f"approve:{app_id}"
+            ),
+            InlineKeyboardButton(
+                text="❌ Отказать",
+                callback_data=f"reject:{app_id}"
+            )
+        ]]
     )
 
 
@@ -66,7 +74,9 @@ async def start(message: Message, state: FSMContext):
 @dp.message(Form.photo, F.photo)
 async def get_photo(message: Message, state: FSMContext):
     await state.update_data(photo=message.photo[-1].file_id)
-    await message.answer("✅ Фото получено!\n\n🔢 Введи свой статик:")
+    await message.answer(
+        "✅ Фото получено!\n\n🔢 Введи свой статик:"
+    )
     await state.set_state(Form.static)
 
 
@@ -82,7 +92,7 @@ async def get_static(message: Message, state: FSMContext):
         return
 
     await state.update_data(static=message.text)
-    await message.answer("🖥 Теперь укажи свой сервер:")
+    await message.answer("🖥 Укажи название сервера:")
     await state.set_state(Form.server)
 
 
@@ -93,9 +103,10 @@ async def get_server(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
+    app_id = uuid.uuid4().hex[:8]
 
     username = message.from_user.username
-    user_line = (
+    username_text = (
         f"@{escape(username)}" if username else "Не указан"
     )
 
@@ -103,69 +114,164 @@ async def get_server(message: Message, state: FSMContext):
         "📋 <b>НОВАЯ АНКЕТА</b>\n\n"
         f"🔢 Статик: {escape(data['static'])}\n"
         f"🖥 Сервер: {escape(message.text)}\n"
-        f"👤 Username: {user_line}\n\n"
+        f"👤 Username: {username_text}\n\n"
         "⏳ Статус: Ожидает проверки"
     )
 
+    applications[app_id] = {
+        "user_id": message.from_user.id,
+        "caption": caption,
+        "status": "pending",
+        "admin_messages": []
+    }
+
     try:
-        await bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=data["photo"],
-            caption=caption,
-            reply_markup=review_keyboard()
-        )
+        for admin_id in ADMIN_IDS:
+            sent = await bot.send_photo(
+                chat_id=admin_id,
+                photo=data["photo"],
+                caption=caption,
+                reply_markup=review_keyboard(app_id)
+            )
+            applications[app_id]["admin_messages"].append(
+                (admin_id, sent.message_id)
+            )
+
         await message.answer("✅ Анкета успешно отправлена!")
+
     except Exception:
-        await message.answer("❌ Не удалось отправить анкету. Попробуй позже.")
+        applications.pop(app_id, None)
+        await message.answer(
+            "❌ Не удалось отправить анкету. "
+            "Попробуй позже."
+        )
 
     await state.clear()
 
 
-@dp.callback_query(F.data.startswith("status:"))
-async def change_status(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+async def update_admin_messages(app, caption):
+    for chat_id, message_id in app["admin_messages"]:
+        try:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=caption,
+                reply_markup=None
+            )
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("У тебя нет прав.", show_alert=True)
+        return
+
+    app_id = callback.data.split(":", 1)[1]
+    app = applications.get(app_id)
+
+    if not app or app["status"] != "pending":
+        await callback.answer("Эта анкета уже обработана.")
+        return
+
+    app["status"] = "processing"
+    caption = app["caption"] + "\n\n✅ <b>Статус: Выдано</b>"
+
+    await update_admin_messages(app, caption)
+    app["status"] = "issued"
+
+    try:
+        await bot.send_message(
+            app["user_id"],
+            "✅ <b>Ваша анкета одобрена!</b>\n\n"
+            "Поздравляем! Ваша заявка получила одобрение."
+        )
+        await callback.answer("Анкета одобрена!")
+    except Exception:
         await callback.answer(
-            "У тебя нет прав для проверки анкет.",
+            "Статус изменён, но сообщение пользователю не отправлено.",
             show_alert=True
         )
+
+
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("У тебя нет прав.", show_alert=True)
         return
 
-    if not callback.message or not callback.message.caption:
-        await callback.answer("Не удалось найти анкету.")
+    app_id = callback.data.split(":", 1)[1]
+    app = applications.get(app_id)
+
+    if not app or app["status"] != "pending":
+        await callback.answer("Эта анкета уже обрабатывается.")
         return
 
-    if "⏳ Статус: Ожидает проверки" not in callback.message.caption:
-        await callback.answer("Эта анкета уже проверена.")
+    app["status"] = "awaiting_reason"
+
+    await state.update_data(app_id=app_id)
+    await state.set_state(RejectForm.reason)
+
+    await callback.message.answer(
+        "❌ Напиши причину отказа одним сообщением:"
+    )
+    await callback.answer()
+
+
+@dp.message(RejectForm.reason)
+async def get_rejection_reason(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Напиши причину текстом.")
         return
 
-    action = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    app_id = data.get("app_id")
+    app = applications.get(app_id)
 
-    if action == "issued":
-        new_status = "✅ Статус: Выдано"
-    elif action == "rejected":
-        new_status = "❌ Статус: Отказ"
-    else:
-        await callback.answer("Неизвестное действие.")
+    if not app or app["status"] != "awaiting_reason":
+        await message.answer("Эта анкета уже обработана.")
+        await state.clear()
         return
 
-    new_caption = callback.message.caption.replace(
-        "⏳ Статус: Ожидает проверки",
-        new_status
+    reason = message.text.strip()
+
+    if not reason:
+        await message.answer("Причина не должна быть пустой.")
+        return
+
+    app["status"] = "processing"
+
+    caption = (
+        app["caption"]
+        + "\n\n❌ <b>Статус: Отказ</b>\n"
+        + f"📝 <b>Причина:</b> {escape(reason)}"
     )
 
-    await callback.message.edit_caption(
-        caption=new_caption,
-        reply_markup=None
-    )
+    await update_admin_messages(app, caption)
+    app["status"] = "rejected"
 
-    await callback.answer("Статус анкеты изменён!")
+    try:
+        await bot.send_message(
+            app["user_id"],
+            "❌ <b>Ваша анкета отклонена.</b>\n\n"
+            f"📝 <b>Причина:</b> {escape(reason)}"
+        )
+        await message.answer("✅ Отказ отправлен пользователю.")
+    except Exception:
+        await message.answer(
+            "Статус сохранён, но не удалось отправить "
+            "сообщение пользователю."
+        )
+
+    await state.clear()
 
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Анкета отменена. Нажми /start, чтобы начать заново."
+        "Действие отменено. Для новой анкеты нажми /start."
     )
 
 
