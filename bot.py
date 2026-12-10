@@ -20,7 +20,7 @@ from aiogram.client.default import DefaultBotProperties
 
 TOKEN = os.getenv("BOT_TOKEN")
 
-# Сюда позже добавим ID других администраторов
+# Администраторы
 ADMIN_IDS = {1538418594}
 
 if not TOKEN:
@@ -33,7 +33,6 @@ bot = Bot(
 
 dp = Dispatcher(storage=MemoryStorage())
 
-# Временное хранилище анкет
 applications = {}
 
 
@@ -66,16 +65,20 @@ def review_keyboard(app_id):
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Привет! Заполни анкету.\n\n📸 Отправь свою фотографию:"
+        "Привет! Заполни анкету.\n\n"
+        "📸 Отправь свою фотографию:"
     )
     await state.set_state(Form.photo)
 
 
 @dp.message(Form.photo, F.photo)
 async def get_photo(message: Message, state: FSMContext):
-    await state.update_data(photo=message.photo[-1].file_id)
+    await state.update_data(
+        photo=message.photo[-1].file_id
+    )
     await message.answer(
-        "✅ Фото получено!\n\n🔢 Введи свой статик:"
+        "✅ Фото получено!\n\n"
+        "🔢 Введи свой статик (только цифры):"
     )
     await state.set_state(Form.static)
 
@@ -87,11 +90,16 @@ async def wrong_photo(message: Message):
 
 @dp.message(Form.static)
 async def get_static(message: Message, state: FSMContext):
-    if not message.text:
-        await message.answer("Введи статик текстом.")
+    static = message.text or ""
+
+    if not static.isdigit():
+        await message.answer(
+            "❌ Статик должен содержать только цифры. "
+            "Попробуй ещё раз:"
+        )
         return
 
-    await state.update_data(static=message.text)
+    await state.update_data(static=static)
     await message.answer("🖥 Укажи название сервера:")
     await state.set_state(Form.server)
 
@@ -133,6 +141,7 @@ async def get_server(message: Message, state: FSMContext):
                 caption=caption,
                 reply_markup=review_keyboard(app_id)
             )
+
             applications[app_id]["admin_messages"].append(
                 (admin_id, sent.message_id)
             )
@@ -142,8 +151,7 @@ async def get_server(message: Message, state: FSMContext):
     except Exception:
         applications.pop(app_id, None)
         await message.answer(
-            "❌ Не удалось отправить анкету. "
-            "Попробуй позже."
+            "❌ Не удалось отправить анкету. Попробуй позже."
         )
 
     await state.clear()
@@ -271,7 +279,7 @@ async def get_rejection_reason(message: Message, state: FSMContext):
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Действие отменено. Для новой анкеты нажми /start."
+        "Действие отменено. Нажми /start, чтобы начать заново."
     )
 
 
