@@ -1,32 +1,35 @@
 
 import asyncio
 import os
-import uuid
-from html import escape
+import re
+import aiosqlite
 
+from datetime import datetime
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
+    Message, CallbackQuery,
+    ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton
 )
-from aiogram.exceptions import TelegramBadRequest
+
 
 TOKEN = os.getenv("BOT_TOKEN")
-
-# Администраторы
-ADMIN_IDS = {1538418594}
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "1538418594").split(",")
+    if x.strip().isdigit()
+}
+DB_PATH = os.getenv("DB_PATH", "promo_bot.db")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-applications = {}
 
+# ---------- СОСТОЯНИЯ ----------
 
 class Form(StatesGroup):
     photo = State()
@@ -34,8 +37,25 @@ class Form(StatesGroup):
     server = State()
 
 
-class RejectForm(StatesGroup):
+class AdminForm(StatesGroup):
     reason = State()
+    search = State()
+
+
+# ---------- КНОПКИ ----------
+
+BTN_NEW = "🎟 Новая заявка"
+BTN_MY = "📋 Мои заявки"
+BTN_CANCEL = "❌ Отмена"
+
+main_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_NEW)],
+        [KeyboardButton(text=BTN_MY)],
+        [KeyboardButton(text=BTN_CANCEL)]
+    ],
+    resize_keyboard=True
+)
 
 
 def admin_keyboard(app_id):
@@ -49,304 +69,525 @@ def admin_keyboard(app_id):
                 text="❌ Отказать",
                 callback_data=f"reject:{app_id}"
             )
+        ],
+        [
+            InlineKeyboardButton(
+                text="👁 Посмотреть заявку",
+                callback_data=f"view:{app_id}"
+            )
         ]
     ])
 
 
+def admin_panel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📊 Статистика",
+            callback_data="stats"
+        )],
+        [InlineKeyboardButton(
+            text="🔎 Поиск пользователя",
+            callback_data="search"
+        )]
+    ])
+
+
+# ---------- БАЗА ДАННЫХ ----------
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                static TEXT NOT NULL,
+                server TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                status TEXT DEFAULT 'На рассмотрении',
+                reason TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.commit()
+
+
+async def get_application(app_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM applications WHERE id = ?",
+            (app_id,)
+        )
+        return await cursor.fetchone()
+
+
+def username_text(username):
+    return f"@{username}" if username else "не указан"
+
+
+# ---------- СТАРТ ----------
+
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
-
     await message.answer(
-        "Здравствуйте! 👋\n\n"
-        "Если вы пришли по поводу промокодов, "
-        "вам сюда!\n\n"
-        "📸 Отправьте фотографию или видео, "
-        "где видно, что вы вводили промокод."
+        "Здравствуйте! 👋 Если вы пришли по поводу промокодов, вам сюда!\n\n"
+        "Выберите действие:",
+        reply_markup=main_keyboard
     )
 
-    await state.set_state(Form.photo)
 
+# ---------- НОВАЯ ЗАЯВКА ----------
 
-@dp.message(Command("cancel"))
-async def cancel(message: Message, state: FSMContext):
+@dp.message(F.text == BTN_NEW)
+async def new_application(message: Message, state: FSMContext):
     await state.clear()
+    await state.set_state(Form.photo)
     await message.answer(
-        "Анкета отменена. Чтобы начать заново, отправьте /start."
+        "📸 Отправьте фото или видео подтверждения."
     )
 
 
-# Получение фотографии или видео
 @dp.message(Form.photo, F.photo | F.video)
-async def get_media(message: Message, state: FSMContext):
+async def get_photo(message: Message, state: FSMContext):
     if message.photo:
         media_type = "photo"
-        media_id = message.photo[-1].file_id
+        file_id = message.photo[-1].file_id
     else:
         media_type = "video"
-        media_id = message.video.file_id
+        file_id = message.video.file_id
 
     await state.update_data(
         media_type=media_type,
-        media_id=media_id
+        file_id=file_id
     )
 
     await state.set_state(Form.static)
     await message.answer(
-        "✅ Доказательство получено!\n\n"
-        "🔢 Теперь введите свой статик (только цифры):"
+        "🔢 Теперь отправьте статик (только цифры)."
     )
 
 
 @dp.message(Form.photo)
 async def wrong_media(message: Message):
-    await message.answer(
-        "❗ Отправьте фотографию или видео, "
-        "где видно, что вы вводили промокод."
-    )
+    await message.answer("Пожалуйста, отправьте фото или видео.")
 
 
-# Получение статика
 @dp.message(Form.static)
 async def get_static(message: Message, state: FSMContext):
-    static = (message.text or "").strip()
-
-    if not static.isdigit():
-        await message.answer(
-            "❗ Статик должен содержать только цифры."
-        )
+    if not message.text or not re.fullmatch(r"\d+", message.text.strip()):
+        await message.answer("❗ Статик должен содержать только цифры.")
         return
 
-    await state.update_data(static=static)
+    await state.update_data(static=message.text.strip())
     await state.set_state(Form.server)
 
-    await message.answer("🎮 Напишите название сервера:")
+    await message.answer("🌐 Укажите название сервера.")
 
 
-# Получение сервера и отправка заявки
 @dp.message(Form.server)
 async def get_server(message: Message, state: FSMContext):
-    server = (message.text or "").strip()
-
-    if not server:
-        await message.answer("Введите название сервера текстом.")
+    if not message.text or not message.text.strip():
+        await message.answer("Укажите название сервера текстом.")
         return
 
     data = await state.get_data()
 
-    app_id = uuid.uuid4().hex[:8]
+    user_id = message.from_user.id
+    username = message.from_user.username
+    server = message.text.strip()
 
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else "не указан"
-    )
+    created_at = datetime.now().strftime("%d.%m.%Y %H:%M")
 
-    applications[app_id] = {
-        "user_id": message.from_user.id,
-        "username": username,
-        "media_type": data["media_type"],
-        "media_id": data["media_id"],
-        "static": data["static"],
-        "server": server,
-        "status": "pending",
-        "admin_messages": []
-    }
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            INSERT INTO applications
+            (user_id, username, static, server, media_type,
+             file_id, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            user_id,
+            username,
+            data["static"],
+            server,
+            data["media_type"],
+            data["file_id"],
+            "На рассмотрении",
+            created_at
+        ))
+        app_id = cursor.lastrowid
+        await db.commit()
 
     caption = (
-        "📩 <b>Новая заявка!</b>\n\n"
-        f"👤 Пользователь: {escape(username)}\n"
-        f"🔢 Статик: <code>{escape(data['static'])}</code>\n"
-        f"🎮 Сервер: {escape(server)}"
+        f"📨 Новая заявка №{app_id}\n\n"
+        f"👤 Пользователь: {username_text(username)}\n"
+        f"🔢 Статик: {data['static']}\n"
+        f"🌐 Сервер: {server}\n"
+        f"📅 Дата: {created_at}\n"
+        f"📌 Статус: На рассмотрении"
     )
 
-    try:
-        for admin_id in ADMIN_IDS:
+    sent = 0
+
+    for admin_id in ADMIN_IDS:
+        try:
             if data["media_type"] == "photo":
-                sent = await bot.send_photo(
-                    chat_id=admin_id,
-                    photo=data["media_id"],
+                await bot.send_photo(
+                    admin_id,
+                    data["file_id"],
                     caption=caption,
-                    reply_markup=admin_keyboard(app_id),
-                    parse_mode="HTML"
+                    reply_markup=admin_keyboard(app_id)
                 )
             else:
-                sent = await bot.send_video(
-                    chat_id=admin_id,
-                    video=data["media_id"],
+                await bot.send_video(
+                    admin_id,
+                    data["file_id"],
                     caption=caption,
-                    reply_markup=admin_keyboard(app_id),
-                    parse_mode="HTML"
+                    reply_markup=admin_keyboard(app_id)
                 )
-
-            applications[app_id]["admin_messages"].append(
-                (admin_id, sent.message_id)
-            )
-
-    except Exception:
-        applications.pop(app_id, None)
-        await message.answer(
-            "❌ Не удалось отправить заявку. Попробуйте позже."
-        )
-        await state.clear()
-        return
-
-    await message.answer(
-        "✅ Ваша анкета отправлена администратору!\n\n"
-        "Ожидайте решения."
-    )
+            sent += 1
+        except Exception:
+            pass
 
     await state.clear()
 
+    if sent:
+        await message.answer(
+            "✅ Заявка отправлена администраторам!\n"
+            "Ожидайте решения.",
+            reply_markup=main_keyboard
+        )
+    else:
+        await message.answer(
+            "⚠️ Заявка сохранена, но не удалось отправить её "
+            "администраторам. Сообщите администратору.",
+            reply_markup=main_keyboard
+        )
 
-# Обновление заявок у администраторов
-async def update_admin_messages(app_id, status_text):
-    app = applications.get(app_id)
+
+# ---------- МОИ ЗАЯВКИ ----------
+
+@dp.message(F.text == BTN_MY)
+async def my_applications(message: Message):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT id, status, created_at, reason
+            FROM applications
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 10
+        """, (message.from_user.id,))
+        rows = await cursor.fetchall()
+
+    if not rows:
+        await message.answer("У вас пока нет заявок.")
+        return
+
+    text = "📋 Ваши последние заявки:\n\n"
+
+    for app_id, status, created_at, reason in rows:
+        text += (
+            f"Заявка №{app_id}\n"
+            f"📅 {created_at}\n"
+            f"📌 Статус: {status}\n"
+        )
+        if reason:
+            text += f"💬 Причина отказа: {reason}\n"
+        text += "\n"
+
+    await message.answer(text)
+
+
+# ---------- ОТМЕНА ----------
+
+@dp.message(Command("cancel"))
+@dp.message(F.text == BTN_CANCEL)
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Действие отменено.",
+        reply_markup=main_keyboard
+    )
+
+
+# ---------- АДМИН-ПАНЕЛЬ ----------
+
+@dp.message(Command("admin"))
+async def admin_panel(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    await message.answer(
+        "🛠 Панель администратора",
+        reply_markup=admin_panel_keyboard()
+    )
+
+
+# ---------- ПРОСМОТР ЗАЯВКИ ----------
+
+@dp.callback_query(F.data.startswith("view:"))
+async def view_application(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    app_id = int(call.data.split(":")[1])
+    app = await get_application(app_id)
 
     if not app:
+        await call.answer("Заявка не найдена.", show_alert=True)
         return
 
-    for admin_id, message_id in app["admin_messages"]:
-        try:
-            await bot.edit_message_caption(
-                chat_id=admin_id,
-                message_id=message_id,
-                caption=(
-                    "📩 <b>Заявка</b>\n\n"
-                    f"👤 Пользователь: {escape(app['username'])}\n"
-                    f"🔢 Статик: <code>{escape(app['static'])}</code>\n"
-                    f"🎮 Сервер: {escape(app['server'])}\n\n"
-                    f"{status_text}"
-                ),
-                parse_mode="HTML",
-                reply_markup=None
-            )
-        except TelegramBadRequest:
-            pass
-
-
-# Одобрение заявки
-@dp.callback_query(F.data.startswith("approve:"))
-async def approve(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "У вас нет прав администратора.",
-            show_alert=True
-        )
-        return
-
-    app_id = callback.data.split(":", 1)[1]
-    app = applications.get(app_id)
-
-    if not app or app["status"] != "pending":
-        await callback.answer("Заявка уже обработана.")
-        return
-
-    app["status"] = "approved"
-
-    await update_admin_messages(
-        app_id,
-        "✅ <b>Заявка одобрена</b>"
+    text = (
+        f"📨 Заявка №{app['id']}\n\n"
+        f"👤 Пользователь: {username_text(app['username'])}\n"
+        f"🔢 Статик: {app['static']}\n"
+        f"🌐 Сервер: {app['server']}\n"
+        f"📅 Дата: {app['created_at']}\n"
+        f"📌 Статус: {app['status']}"
     )
+
+    if app["reason"]:
+        text += f"\n💬 Причина отказа: {app['reason']}"
+
+    await call.message.answer(text)
+    await call.answer()
+
+
+# ---------- ВЫДАТЬ ПРОМОКОД ----------
+
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve_application(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    app_id = int(call.data.split(":")[1])
+    app = await get_application(app_id)
+
+    if not app or app["status"] != "На рассмотрении":
+        await call.answer("Эта заявка уже обработана.", show_alert=True)
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE applications SET status = ? WHERE id = ?",
+            ("Одобрена", app_id)
+        )
+        await db.commit()
 
     try:
         await bot.send_message(
             app["user_id"],
-            "✅ Ваша анкета одобрена!"
+            f"✅ Ваша заявка №{app_id} одобрена!"
         )
     except Exception:
         pass
 
-    await callback.answer("Заявка одобрена!")
-
-
-# Запрос причины отказа
-@dp.callback_query(F.data.startswith("reject:"))
-async def reject(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer(
-            "У вас нет прав администратора.",
-            show_alert=True
-        )
-        return
-
-    app_id = callback.data.split(":", 1)[1]
-    app = applications.get(app_id)
-
-    if not app or app["status"] != "pending":
-        await callback.answer("Заявка уже обработана.")
-        return
-
-    app["status"] = "awaiting_reason"
-
-    await state.update_data(reject_app_id=app_id)
-    await state.set_state(RejectForm.reason)
-
-    await callback.message.answer(
-        "✏️ Напишите причину отказа:"
+    await call.message.edit_caption(
+        caption=(call.message.caption or "") + "\n\n✅ ОДОБРЕНО",
+        reply_markup=None
     )
+    await call.answer("Заявка одобрена!")
 
-    await callback.answer()
+
+# ---------- ОТКАЗ ----------
+
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject_application(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    app_id = int(call.data.split(":")[1])
+    app = await get_application(app_id)
+
+    if not app or app["status"] != "На рассмотрении":
+        await call.answer("Эта заявка уже обработана.", show_alert=True)
+        return
+
+    await state.update_data(
+        app_id=app_id,
+        admin_chat_id=call.message.chat.id,
+        admin_message_id=call.message.message_id
+    )
+    await state.set_state(AdminForm.reason)
+
+    await call.message.answer(
+        f"Напишите причину отказа для заявки №{app_id}."
+    )
+    await call.answer()
 
 
-# Получение причины отказа
-@dp.message(RejectForm.reason)
+@dp.message(AdminForm.reason)
 async def reject_reason(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         return
 
-    reason = (message.text or "").strip()
-
-    if not reason:
+    if not message.text or not message.text.strip():
         await message.answer("Напишите причину текстом.")
         return
 
     data = await state.get_data()
-    app_id = data.get("reject_app_id")
-    app = applications.get(app_id)
+    app_id = data["app_id"]
+    reason = message.text.strip()
 
-    if not app or app["status"] != "awaiting_reason":
-        await message.answer("Заявка уже обработана или не найдена.")
+    app = await get_application(app_id)
+
+    if not app or app["status"] != "На рассмотрении":
         await state.clear()
+        await message.answer("Заявка уже обработана.")
         return
 
-    app["status"] = "rejected"
-    app["reason"] = reason
-
-    await update_admin_messages(
-        app_id,
-        "❌ <b>Заявка отклонена</b>\n"
-        f"Причина: {escape(reason)}"
-    )
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE applications
+            SET status = ?, reason = ?
+            WHERE id = ?
+        """, ("Отклонена", reason, app_id))
+        await db.commit()
 
     try:
         await bot.send_message(
             app["user_id"],
-            "❌ Ваша анкета отклонена.\n\n"
-            f"Причина: {reason}"
+            f"❌ Ваша заявка №{app_id} отклонена.\n\n"
+            f"Причина: {reason}\n\n"
+            f"Вы можете сразу отправить новую заявку."
         )
     except Exception:
-        await message.answer(
-            "Не удалось отправить уведомление пользователю."
-        )
+        pass
 
-    await message.answer("❌ Заявка отклонена.")
+    try:
+        await bot.edit_message_caption(
+            chat_id=data["admin_chat_id"],
+            message_id=data["admin_message_id"],
+            caption=(
+                f"📨 Заявка №{app_id}\n\n"
+                f"👤 Пользователь: {username_text(app['username'])}\n"
+                f"🔢 Статик: {app['static']}\n"
+                f"🌐 Сервер: {app['server']}\n"
+                f"📅 Дата: {app['created_at']}\n"
+                f"📌 Статус: Отклонена\n"
+                f"💬 Причина: {reason}"
+            ),
+            reply_markup=None
+        )
+    except Exception:
+        pass
+
+    await state.clear()
+    await message.answer("❌ Отказ оформлен.")
+
+
+# ---------- СТАТИСТИКА ----------
+
+@dp.callback_query(F.data == "stats")
+async def statistics(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT
+                COUNT(*),
+                SUM(CASE WHEN status = 'Одобрена' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status = 'Отклонена' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN status = 'На рассмотрении' THEN 1 ELSE 0 END)
+            FROM applications
+        """)
+        total, approved, rejected, pending = await cursor.fetchone()
+
+    await call.message.answer(
+        "📊 Статистика заявок\n\n"
+        f"📨 Всего: {total or 0}\n"
+        f"✅ Одобрено: {approved or 0}\n"
+        f"❌ Отклонено: {rejected or 0}\n"
+        f"⏳ На рассмотрении: {pending or 0}"
+    )
+    await call.answer()
+
+
+# ---------- ПОИСК ПОЛЬЗОВАТЕЛЯ ----------
+
+@dp.callback_query(F.data == "search")
+async def search_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    await state.set_state(AdminForm.search)
+    await call.message.answer(
+        "🔎 Отправьте Telegram-ник пользователя "
+        "(например, @username) или его числовой ID."
+    )
+    await call.answer()
+
+
+@dp.message(AdminForm.search)
+async def search_user(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    query = message.text.strip().lstrip("@")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        if query.isdigit():
+            cursor = await db.execute("""
+                SELECT id, username, status, created_at
+                FROM applications
+                WHERE user_id = ?
+                ORDER BY id DESC LIMIT 10
+            """, (int(query),))
+        else:
+            cursor = await db.execute("""
+                SELECT id, username, status, created_at
+                FROM applications
+                WHERE LOWER(username) = LOWER(?)
+                ORDER BY id DESC LIMIT 10
+            """, (query,))
+
+        rows = await cursor.fetchall()
+
     await state.clear()
 
+    if not rows:
+        await message.answer("Заявки этого пользователя не найдены.")
+        return
 
-# Все остальные сообщения
+    text = "🔎 Результаты поиска:\n\n"
+
+    for app_id, username, status, created_at in rows:
+        text += (
+            f"Заявка №{app_id}\n"
+            f"👤 {username_text(username)}\n"
+            f"📌 {status}\n"
+            f"📅 {created_at}\n\n"
+        )
+
+    await message.answer(text)
+
+
+# ---------- НЕПОДХОДЯЩИЕ СООБЩЕНИЯ ----------
+
 @dp.message()
 async def other_messages(message: Message):
     await message.answer(
-        "❌ Здесь можно только заполнить анкету.\n"
-        "Нажмите /start, чтобы начать."
+        "🎟 Используйте кнопки меню или отправьте /start.",
+        reply_markup=main_keyboard
     )
 
 
+# ---------- ЗАПУСК ----------
+
 async def main():
     if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в Railway Variables.")
+        raise RuntimeError("Не задан BOT_TOKEN в переменных Railway.")
 
+    await init_db()
+    print("Бот запущен!")
     await dp.start_polling(bot)
 
 
