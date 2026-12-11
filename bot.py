@@ -2,6 +2,7 @@
 import asyncio
 import os
 import re
+import time
 from datetime import datetime
 
 import aiosqlite
@@ -36,14 +37,15 @@ CREATOR_IDS = {
 }
 
 INITIAL_ADMINS = set(CREATOR_IDS)
+ADMIN_IDS = set(INITIAL_ADMINS)
+
+COOLDOWN_SECONDS = 60
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в Railway Variables")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
-
-ADMIN_IDS = set(INITIAL_ADMINS)
 
 
 # ==================================================
@@ -165,6 +167,63 @@ async def notify_creator(text):
 
 
 # ==================================================
+# АНТИСПАМ И ЗАЩИТА ОТ ПОВТОРНЫХ ЗАЯВОК
+# ==================================================
+
+async def has_pending_application(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT id
+            FROM applications
+            WHERE user_id = ? AND status = ?
+            LIMIT 1
+            """,
+            (user_id, "На рассмотрении")
+        )
+
+        return await cursor.fetchone() is not None
+
+
+async def check_cooldown(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT last_attempt
+            FROM user_cooldowns
+            WHERE user_id = ?
+            """,
+            (user_id,)
+        )
+
+        row = await cursor.fetchone()
+
+    if row is None:
+        return True, 0
+
+    remaining = COOLDOWN_SECONDS - (time.time() - row[0])
+
+    if remaining > 0:
+        return False, int(remaining) + 1
+
+    return True, 0
+
+
+async def set_cooldown(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO user_cooldowns
+            (user_id, last_attempt)
+            VALUES (?, ?)
+            """,
+            (user_id, time.time())
+        )
+
+        await db.commit()
+
+
+# ==================================================
 # НАСТРОЙКИ ПРИЁМА ЗАЯВОК
 # ==================================================
 
@@ -188,6 +247,7 @@ async def set_applications_enabled(enabled: bool):
             """,
             ("applications_enabled", "1" if enabled else "0")
         )
+
         await db.commit()
 
 
@@ -217,6 +277,7 @@ async def log_action(admin_id, app_id, action, reason=None):
             """,
             (admin_id, app_id, action, reason, now())
         )
+
         await db.commit()
 
 
@@ -245,6 +306,29 @@ def get_main_keyboard(user_id):
     return ReplyKeyboardMarkup(
         keyboard=keyboard,
         resize_keyboard=True
+    )
+
+
+# ==================================================
+# ПОДТВЕРЖДЕНИЕ ДЕЙСТВИЙ
+# ==================================================
+
+def confirm_action_keyboard(action, app_id):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Да, подтвердить",
+                    callback_data=f"confirm_{action}:{app_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✖️ Отмена",
+                    callback_data=f"cancel_confirm:{app_id}"
+                )
+            ]
+        ]
     )
 
 
@@ -427,6 +511,15 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )
+            """
+        )
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_cooldowns (
+                user_id INTEGER PRIMARY KEY,
+                last_attempt REAL NOT NULL
             )
             """
         )
@@ -720,7 +813,9 @@ async def admins_list(message: Message):
 @dp.message(Command("addadmin"))
 async def add_admin(message: Message):
     if not is_creator(message.from_user.id):
-        await message.answer("⛔ Только создатели могут добавлять администраторов.")
+        await message.answer(
+            "⛔ Только создатели могут добавлять администраторов."
+        )
         return
 
     parts = (message.text or "").split()
@@ -766,7 +861,9 @@ async def add_admin(message: Message):
 @dp.message(Command("removeadmin"))
 async def remove_admin(message: Message):
     if not is_creator(message.from_user.id):
-        await message.answer("⛔ Только создатели могут удалять администраторов.")
+        await message.answer(
+            "⛔ Только создатели могут удалять администраторов."
+        )
         return
 
     parts = (message.text or "").split()
@@ -883,6 +980,7 @@ async def panel_applications(callback: CallbackQuery):
             """,
             ("На рассмотрении",)
         )
+
         rows = await cursor.fetchall()
 
     if not rows:
@@ -1037,6 +1135,7 @@ async def get_action_history():
             LIMIT 20
             """
         )
+
         return await cursor.fetchall()
 
 
@@ -1090,6 +1189,8 @@ async def action_history(message: Message):
 @dp.message(Command("new"))
 @dp.message(F.text == "🎟 Новая заявка")
 async def new_application(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+
     enabled = await get_applications_enabled()
 
     if not enabled:
@@ -1098,6 +1199,25 @@ async def new_application(message: Message, state: FSMContext):
             "Попробуй позже."
         )
         return
+
+    if await has_pending_application(user_id):
+        await message.answer(
+            "🟣 У тебя уже есть заявка на рассмотрении.\n\n"
+            "Дождись решения администрации. "
+            "Отправить ещё одну заявку пока нельзя."
+        )
+        return
+
+    allowed, remaining = await check_cooldown(user_id)
+
+    if not allowed:
+        await message.answer(
+            f"🚫 Не так быстро!\n\n"
+            f"Повтори попытку через {remaining} сек."
+        )
+        return
+
+    await set_cooldown(user_id)
 
     await state.clear()
     await state.set_state(ApplicationForm.photo)
@@ -1166,6 +1286,11 @@ async def receive_static(message: Message, state: FSMContext):
     )
 
 
+@dp.message(ApplicationForm.server)
+async def invalid_server_input(message: Message):
+    await message.answer("🟣 Выбери сервер кнопкой ниже.")
+
+
 # ==================================================
 # ВЫБОР СЕРВЕРА И СОХРАНЕНИЕ ЗАЯВКИ
 # ==================================================
@@ -1205,7 +1330,38 @@ async def receive_server(callback: CallbackQuery, state: FSMContext):
     username = callback.from_user.username
     created_at = now()
 
+    # Повторная проверка непосредственно перед сохранением.
+    # BEGIN IMMEDIATE защищает от двух одновременных INSERT.
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+
+        cursor = await db.execute(
+            """
+            SELECT id
+            FROM applications
+            WHERE user_id = ? AND status = ?
+            LIMIT 1
+            """,
+            (user_id, "На рассмотрении")
+        )
+
+        existing = await cursor.fetchone()
+
+        if existing:
+            await db.rollback()
+            await state.clear()
+
+            await callback.message.edit_text(
+                "🟣 У тебя уже есть заявка на рассмотрении.\n"
+                "Дождись решения администрации."
+            )
+
+            await callback.answer(
+                "Заявка уже существует.",
+                show_alert=True
+            )
+            return
+
         cursor = await db.execute(
             """
             INSERT INTO applications
@@ -1271,6 +1427,7 @@ async def receive_server(callback: CallbackQuery, state: FSMContext):
                     caption=caption,
                     reply_markup=admin_keyboard(app_id)
                 )
+
         except TelegramAPIError:
             pass
 
@@ -1386,7 +1543,7 @@ async def view_application(callback: CallbackQuery):
 
 
 # ==================================================
-# ОДОБРЕНИЕ
+# ЗАПРОС ПОДТВЕРЖДЕНИЯ ОДОБРЕНИЯ
 # ==================================================
 
 @dp.callback_query(F.data.startswith("approve:"))
@@ -1403,11 +1560,40 @@ async def approve_application(callback: CallbackQuery):
 
     row = await get_application(app_id)
 
-    if not row:
-        await callback.answer("Заявка не найдена.", show_alert=True)
+    if not row or row["status"] != "На рассмотрении":
+        await callback.answer(
+            "Заявка уже обработана или не найдена.",
+            show_alert=True
+        )
         return
 
-    if row["status"] != "На рассмотрении":
+    await callback.message.answer(
+        f"🟣 Подтвердить одобрение заявки №{app_id}?",
+        reply_markup=confirm_action_keyboard("approve", app_id)
+    )
+
+    await callback.answer()
+
+
+# ==================================================
+# ПОДТВЕРЖДЁННОЕ ОДОБРЕНИЕ
+# ==================================================
+
+@dp.callback_query(F.data.startswith("confirm_approve:"))
+async def confirm_approve_application(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    try:
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Неверный номер заявки.", show_alert=True)
+        return
+
+    row = await get_application(app_id)
+
+    if not row or row["status"] != "На рассмотрении":
         await callback.answer("Заявка уже обработана.", show_alert=True)
         return
 
@@ -1450,11 +1636,25 @@ async def approve_application(callback: CallbackQuery):
 
 
 # ==================================================
-# ОТКАЗ
+# ОТМЕНА ПОДТВЕРЖДЕНИЯ
+# ==================================================
+
+@dp.callback_query(F.data.startswith("cancel_confirm:"))
+async def cancel_confirmation(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Действие отменено.")
+
+
+# ==================================================
+# ЗАПРОС ПОДТВЕРЖДЕНИЯ ОТКАЗА
 # ==================================================
 
 @dp.callback_query(F.data.startswith("reject:"))
-async def reject_application(callback: CallbackQuery, state: FSMContext):
+async def reject_application(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
@@ -1467,11 +1667,43 @@ async def reject_application(callback: CallbackQuery, state: FSMContext):
 
     row = await get_application(app_id)
 
-    if not row:
-        await callback.answer("Заявка не найдена.", show_alert=True)
+    if not row or row["status"] != "На рассмотрении":
+        await callback.answer(
+            "Заявка уже обработана или не найдена.",
+            show_alert=True
+        )
         return
 
-    if row["status"] != "На рассмотрении":
+    await callback.message.answer(
+        f"🟣 Ты действительно хочешь отклонить заявку №{app_id}?",
+        reply_markup=confirm_action_keyboard("reject", app_id)
+    )
+
+    await callback.answer()
+
+
+# ==================================================
+# ПОДТВЕРЖДЁННЫЙ ОТКАЗ
+# ==================================================
+
+@dp.callback_query(F.data.startswith("confirm_reject:"))
+async def confirm_reject_application(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    try:
+        app_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Неверный номер заявки.", show_alert=True)
+        return
+
+    row = await get_application(app_id)
+
+    if not row or row["status"] != "На рассмотрении":
         await callback.answer("Заявка уже обработана.", show_alert=True)
         return
 
@@ -1480,12 +1712,17 @@ async def reject_application(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminForm.reason)
 
     await callback.message.answer(
-        f"🟣 Напиши причину отказа для заявки №{app_id}.\n\n"
+        f"🟣 Подтверждение получено.\n\n"
+        f"Напиши причину отказа для заявки №{app_id}.\n\n"
         "Для отмены отправь /cancel."
     )
 
-    await callback.answer()
+    await callback.answer("Подтверждено.")
 
+
+# ==================================================
+# СОХРАНЕНИЕ ПРИЧИНЫ ОТКАЗА
+# ==================================================
 
 @dp.message(AdminForm.reason)
 async def reject_reason(message: Message, state: FSMContext):
@@ -1500,7 +1737,12 @@ async def reject_reason(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    app_id = data["app_id"]
+    app_id = data.get("app_id")
+
+    if not app_id:
+        await state.clear()
+        await message.answer("Не удалось определить заявку.")
+        return
 
     row = await get_application(app_id)
 
