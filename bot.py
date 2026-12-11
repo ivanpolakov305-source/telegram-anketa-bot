@@ -30,7 +30,6 @@ from aiogram.exceptions import TelegramAPIError
 TOKEN = os.getenv("BOT_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "promo_bot.db")
 
-# Два создателя с одинаковыми полными правами
 CREATOR_IDS = {
     1538418594,
     920955264,
@@ -45,6 +44,47 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
 ADMIN_IDS = set(INITIAL_ADMINS)
+
+
+# ==================================================
+# СЕРВЕРЫ GTA 5 RP
+# ==================================================
+
+SERVERS = [
+    "BLAINE",
+    "MIRROR",
+    "CHILIAD",
+    "MURRIETA",
+    "REDWOOD",
+    "ROCKFORD",
+    "ECLIPSE",
+    "DOWNTOWN",
+]
+
+
+def servers_keyboard():
+    buttons = []
+
+    for i in range(0, len(SERVERS), 2):
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"🟣 {SERVERS[i]}",
+                callback_data=f"server:{SERVERS[i]}"
+            ),
+            InlineKeyboardButton(
+                text=f"🟣 {SERVERS[i + 1]}",
+                callback_data=f"server:{SERVERS[i + 1]}"
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            text="✖️ ОТМЕНА",
+            callback_data="server_cancel"
+        )
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 # ==================================================
@@ -63,7 +103,7 @@ class AdminForm(StatesGroup):
 
 
 # ==================================================
-# ПРОВЕРКИ И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ==================================================
 
 def is_creator(user_id: int) -> bool:
@@ -152,7 +192,7 @@ async def set_applications_enabled(enabled: bool):
 
 
 # ==================================================
-# РАБОТА С ЗАЯВКАМИ И ИСТОРИЕЙ
+# РАБОТА С ЗАЯВКАМИ
 # ==================================================
 
 async def get_application(app_id):
@@ -181,7 +221,7 @@ async def log_action(admin_id, app_id, action, reason=None):
 
 
 # ==================================================
-# КЛАВИАТУРЫ ПОЛЬЗОВАТЕЛЕЙ
+# ГЛАВНОЕ МЕНЮ
 # ==================================================
 
 def get_main_keyboard(user_id):
@@ -209,13 +249,13 @@ def get_main_keyboard(user_id):
 
 
 # ==================================================
-# КЛАВИАТУРЫ АДМИН-ПАНЕЛЕЙ
+# ПАНЕЛИ
 # ==================================================
 
 def admin_panel_keyboard():
     buttons = [
         [InlineKeyboardButton(
-            text="📨 Заявки на рассмотрении",
+            text="🟣 Заявки на рассмотрении",
             callback_data="panel_applications"
         )],
         [InlineKeyboardButton(
@@ -246,7 +286,7 @@ def admin_panel_keyboard():
 def creator_panel_keyboard():
     buttons = [
         [InlineKeyboardButton(
-            text="📨 Заявки на рассмотрении",
+            text="🟣 Заявки на рассмотрении",
             callback_data="panel_applications"
         )],
         [InlineKeyboardButton(
@@ -270,7 +310,7 @@ def creator_panel_keyboard():
             callback_data="panel_manage"
         )],
         [InlineKeyboardButton(
-            text="⚙️ Управление приёмом заявок",
+            text="⚙️ Приём заявок",
             callback_data="applications_control"
         )],
         [InlineKeyboardButton(
@@ -294,7 +334,7 @@ def admin_keyboard(app_id):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Посмотреть заявку",
+                    text="👁 Посмотреть заявку",
                     callback_data=f"view:{app_id}"
                 )
             ],
@@ -329,7 +369,7 @@ def applications_control_keyboard(enabled):
             ],
             [
                 InlineKeyboardButton(
-                    text="⬅️ Назад в панель",
+                    text="⬅️ Назад",
                     callback_data="back_admin_panel"
                 )
             ]
@@ -410,7 +450,7 @@ async def init_db():
 
 
 # ==================================================
-# СТАРТ И ПОМОЩЬ
+# СТАРТ
 # ==================================================
 
 @dp.message(CommandStart())
@@ -418,11 +458,11 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "👋 Добро пожаловать!\n\n"
-        "💰 Этот бот предназначен для получения выплаты за промокод.\n\n"
-        "🎟 Здесь вы можете отправить заявку на выплату "
+        "🟣 GTA 5 RP | PROMO PAYMENTS\n\n"
+        "Добро пожаловать!\n\n"
+        "💰 Здесь можно отправить заявку на выплату "
         "за свой промокод и отслеживать её статус.\n\n"
-        "📋 Выберите нужный пункт в меню ниже.",
+        "⬛ Выберите нужный пункт меню:",
         reply_markup=get_main_keyboard(message.from_user.id)
     )
 
@@ -430,12 +470,12 @@ async def start(message: Message, state: FSMContext):
 @dp.message(Command("help"))
 async def help_command(message: Message):
     text = (
-        "📚 КОМАНДЫ БОТА\n\n"
+        "🟣 ПОМОЩЬ\n\n"
         "/start — главное меню\n"
         "/new — новая заявка\n"
         "/my — мои заявки\n"
         "/cancel — отменить действие\n"
-        "/myid — узнать свой Telegram ID\n"
+        "/myid — узнать Telegram ID\n"
         "/help — помощь"
     )
 
@@ -461,7 +501,7 @@ async def help_command(message: Message):
 @dp.message(Command("myid"))
 async def myid(message: Message):
     await message.answer(
-        f"Твой Telegram ID: {message.from_user.id}"
+        f"🟣 Твой Telegram ID: {message.from_user.id}"
     )
 
 
@@ -475,7 +515,7 @@ async def cancel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "Действие отменено.",
+        "⬛ 🟣 Действие отменено.",
         reply_markup=get_main_keyboard(message.from_user.id)
     )
 
@@ -493,7 +533,7 @@ async def open_creator_panel(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ\n\n"
+        "⬛ 🟣 ПАНЕЛЬ СОЗДАТЕЛЯ\n\n"
         "Полное управление ботом:",
         reply_markup=creator_panel_keyboard()
     )
@@ -507,13 +547,14 @@ async def open_admin_panel_button(message: Message, state: FSMContext):
 
     await state.clear()
 
-    if is_creator(message.from_user.id):
-        title = "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
-    else:
-        title = "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+    title = (
+        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
+        if is_creator(message.from_user.id)
+        else "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+    )
 
     await message.answer(
-        title + "\n\nВыбери нужный раздел:",
+        "⬛ 🟣 " + title + "\n\nВыбери нужный раздел:",
         reply_markup=get_panel_keyboard(message.from_user.id)
     )
 
@@ -526,13 +567,14 @@ async def admin_panel_command(message: Message, state: FSMContext):
 
     await state.clear()
 
-    if is_creator(message.from_user.id):
-        title = "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
-    else:
-        title = "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+    title = (
+        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
+        if is_creator(message.from_user.id)
+        else "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+    )
 
     await message.answer(
-        title + "\n\nВыбери нужный раздел:",
+        "⬛ 🟣 " + title + "\n\nВыбери нужный раздел:",
         reply_markup=get_panel_keyboard(message.from_user.id)
     )
 
@@ -553,9 +595,14 @@ async def back_admin_panel(callback: CallbackQuery):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
+    title = (
+        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ"
+        if is_creator(callback.from_user.id)
+        else "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА"
+    )
+
     await callback.message.edit_text(
-        "👑 ПАНЕЛЬ СОЗДАТЕЛЯ" if is_creator(callback.from_user.id)
-        else "🛠 ПАНЕЛЬ АДМИНИСТРАТОРА",
+        "⬛ 🟣 " + title,
         reply_markup=get_panel_keyboard(callback.from_user.id)
     )
 
@@ -563,27 +610,24 @@ async def back_admin_panel(callback: CallbackQuery):
 
 
 # ==================================================
-# УПРАВЛЕНИЕ ПРИЁМОМ ЗАЯВОК
+# ПРИЁМ ЗАЯВОК
 # ==================================================
 
 @dp.callback_query(F.data == "applications_control")
 async def applications_control(callback: CallbackQuery):
     if not is_creator(callback.from_user.id):
-        await callback.answer(
-            "⛔ Только создатели могут управлять приёмом заявок.",
-            show_alert=True
-        )
+        await callback.answer("⛔ Только создатели.", show_alert=True)
         return
 
     enabled = await get_applications_enabled()
 
     text = (
         "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
-        "Пользователи могут отправлять новые заявки."
+        "Пользователи могут отправлять заявки."
         if enabled
         else
         "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
-        "Пользователи не могут отправлять новые заявки."
+        "Новые заявки временно не принимаются."
     )
 
     await callback.message.edit_text(
@@ -605,30 +649,23 @@ async def toggle_applications(callback: CallbackQuery):
 
     await set_applications_enabled(new_status)
 
-    if new_status:
-        text = (
-            "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН\n\n"
-            "Пользователи снова могут отправлять заявки."
-        )
-        answer_text = "Приём заявок включён."
-    else:
-        text = (
-            "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН\n\n"
-            "Новые заявки временно не принимаются."
-        )
-        answer_text = "Приём заявок отключён."
+    text = (
+        "🟢 ПРИЁМ ЗАЯВОК ВКЛЮЧЁН"
+        if new_status
+        else "🔴 ПРИЁМ ЗАЯВОК ОТКЛЮЧЁН"
+    )
 
     await callback.message.edit_text(
         text,
         reply_markup=applications_control_keyboard(new_status)
     )
 
-    await callback.answer(answer_text)
-    await notify_creator(answer_text)
+    await callback.answer("Настройки сохранены.")
+    await notify_creator(text)
 
 
 # ==================================================
-# УПРАВЛЕНИЕ АДМИНИСТРАТОРАМИ
+# АДМИНИСТРАТОРЫ
 # ==================================================
 
 @dp.callback_query(F.data == "panel_manage")
@@ -638,45 +675,17 @@ async def panel_manage(callback: CallbackQuery):
         return
 
     await callback.message.answer(
-        "⚙️ УПРАВЛЕНИЕ АДМИНИСТРАТОРАМИ\n\n"
-        "Добавить администратора:\n"
-        "/addadmin ID\n\n"
-        "Удалить администратора:\n"
-        "/removeadmin ID\n\n"
-        "Посмотреть список:\n"
-        "/admins"
+        "⬛ 🟣 УПРАВЛЕНИЕ АДМИНИСТРАТОРАМИ\n\n"
+        "/addadmin ID — добавить администратора\n"
+        "/removeadmin ID — удалить администратора\n"
+        "/admins — список администраторов"
     )
 
     await callback.answer()
 
 
-@dp.callback_query(F.data == "panel_admins")
-async def panel_admins(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
-        return
-
-    lines = ["👮 АДМИНИСТРАТОРЫ БОТА:\n"]
-
-    for admin_id in sorted(ADMIN_IDS):
-        name = await get_admin_name(admin_id)
-
-        if is_creator(admin_id):
-            lines.append(f"👑 {name} — создатель")
-        else:
-            lines.append(f"🛡 {name}")
-
-    await callback.message.answer("\n".join(lines))
-    await callback.answer()
-
-
-@dp.message(Command("admins"))
-async def admins_list(message: Message):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ Нет доступа.")
-        return
-
-    lines = ["👮 Администраторы бота:\n"]
+async def send_admin_list(message):
+    lines = ["🟣 АДМИНИСТРАТОРЫ БОТА:\n"]
 
     for admin_id in sorted(ADMIN_IDS):
         name = await get_admin_name(admin_id)
@@ -689,19 +698,35 @@ async def admins_list(message: Message):
     await message.answer("\n".join(lines))
 
 
+@dp.callback_query(F.data == "panel_admins")
+async def panel_admins(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await send_admin_list(callback.message)
+    await callback.answer()
+
+
+@dp.message(Command("admins"))
+async def admins_list(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Нет доступа.")
+        return
+
+    await send_admin_list(message)
+
+
 @dp.message(Command("addadmin"))
 async def add_admin(message: Message):
     if not is_creator(message.from_user.id):
-        await message.answer("⛔ Команда доступна только создателям.")
+        await message.answer("⛔ Только создатели могут добавлять администраторов.")
         return
 
     parts = (message.text or "").split()
 
     if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer(
-            "Использование:\n/addadmin ID\n\n"
-            "Пример: /addadmin 123456789"
-        )
+        await message.answer("Использование: /addadmin ID")
         return
 
     new_id = int(parts[1])
@@ -719,13 +744,12 @@ async def add_admin(message: Message):
 
     await update_admins()
 
-    await message.answer(f"✅ Администратор {new_id} добавлен.")
+    await message.answer(f"🟣 Администратор {new_id} добавлен.")
 
     try:
         await bot.send_message(
             new_id,
-            "🛡 Тебя добавили в администраторы бота.\n"
-            "Напиши /start, чтобы открыть меню."
+            "🛡 Тебя добавили в администраторы бота. Напиши /start."
         )
     except TelegramAPIError:
         await message.answer(
@@ -742,26 +766,23 @@ async def add_admin(message: Message):
 @dp.message(Command("removeadmin"))
 async def remove_admin(message: Message):
     if not is_creator(message.from_user.id):
-        await message.answer("⛔ Команда доступна только создателям.")
+        await message.answer("⛔ Только создатели могут удалять администраторов.")
         return
 
     parts = (message.text or "").split()
 
     if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer(
-            "Использование:\n/removeadmin ID\n\n"
-            "Пример: /removeadmin 123456789"
-        )
+        await message.answer("Использование: /removeadmin ID")
         return
 
     remove_id = int(parts[1])
 
     if is_creator(remove_id):
-        await message.answer("Нельзя удалить создателя бота.")
+        await message.answer("Нельзя удалить создателя.")
         return
 
     if remove_id not in ADMIN_IDS:
-        await message.answer("Этот пользователь не является администратором.")
+        await message.answer("Этот пользователь не администратор.")
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -773,12 +794,12 @@ async def remove_admin(message: Message):
 
     await update_admins()
 
-    await message.answer(f"✅ Администратор {remove_id} удалён.")
+    await message.answer(f"🟣 Администратор {remove_id} удалён.")
 
     try:
         await bot.send_message(
             remove_id,
-            "ℹ️ Твои права администратора бота были сняты."
+            "Твои права администратора были сняты."
         )
     except TelegramAPIError:
         pass
@@ -829,7 +850,7 @@ async def panel_stats(callback: CallbackQuery):
     total, pending, approved, rejected = await get_statistics()
 
     await callback.message.answer(
-        "📊 СТАТИСТИКА\n\n"
+        "⬛ 🟣 СТАТИСТИКА\n\n"
         f"📨 Всего заявок: {total}\n"
         f"⏳ На рассмотрении: {pending}\n"
         f"✅ Одобрено: {approved}\n"
@@ -870,12 +891,12 @@ async def panel_applications(callback: CallbackQuery):
         return
 
     await callback.message.answer(
-        f"📨 Заявки на рассмотрении: {len(rows)}"
+        f"🟣 Заявки на рассмотрении: {len(rows)}"
     )
 
     for row in rows:
         caption = (
-            f"📋 Заявка №{row['id']}\n\n"
+            f"🟣 ЗАЯВКА №{row['id']}\n\n"
             f"👤 Пользователь: {user_label(row['username'], row['user_id'])}\n"
             f"🔢 Статик: {row['static']}\n"
             f"🌐 Сервер: {row['server']}\n"
@@ -900,15 +921,13 @@ async def panel_applications(callback: CallbackQuery):
                 )
 
         except TelegramAPIError:
-            await callback.message.answer(
-                f"Не удалось отправить заявку №{row['id']}."
-            )
+            pass
 
     await callback.answer()
 
 
 # ==================================================
-# ПОИСК ЗАЯВОК
+# ПОИСК
 # ==================================================
 
 @dp.callback_query(F.data == "panel_search")
@@ -921,7 +940,7 @@ async def panel_search(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminForm.search)
 
     await callback.message.answer(
-        "🔎 Введи номер заявки, статик или Telegram ID пользователя.\n\n"
+        "🔎 Введи номер заявки, статик или Telegram ID.\n"
         "Для отмены отправь /cancel."
     )
 
@@ -938,7 +957,7 @@ async def search_start(message: Message, state: FSMContext):
     await state.set_state(AdminForm.search)
 
     await message.answer(
-        "🔎 Введи номер заявки, статик или Telegram ID пользователя.\n\n"
+        "🔎 Введи номер заявки, статик или Telegram ID.\n"
         "Для отмены отправь /cancel."
     )
 
@@ -991,7 +1010,7 @@ async def search_application(message: Message, state: FSMContext):
 
     for row in rows:
         await message.answer(
-            f"📋 Заявка №{row['id']}\n"
+            f"🟣 Заявка №{row['id']}\n"
             f"Пользователь: {row['user_id']}\n"
             f"Статик: {row['static']}\n"
             f"Сервер: {row['server']}\n"
@@ -1025,7 +1044,7 @@ def format_history(rows):
     if not rows:
         return "📜 История действий пока пуста."
 
-    text = "📜 ИСТОРИЯ ДЕЙСТВИЙ\n\n"
+    text = "⬛ 🟣 ИСТОРИЯ ДЕЙСТВИЙ\n\n"
 
     for admin_id, app_id, action, reason, created_at in rows:
         text += (
@@ -1075,15 +1094,18 @@ async def new_application(message: Message, state: FSMContext):
 
     if not enabled:
         await message.answer(
-            "⛔ Приём заявок временно отключён.\n\n"
-            "Попробуй отправить заявку позже."
+            "🔴 Приём заявок временно отключён.\n\n"
+            "Попробуй позже."
         )
         return
 
     await state.clear()
     await state.set_state(ApplicationForm.photo)
 
-    await message.answer("📷 Отправь фото или видео подтверждения.")
+    await message.answer(
+        "⬛ 🟣 НОВАЯ ЗАЯВКА\n\n"
+        "📷 Отправь фото или видео подтверждения."
+    )
 
 
 @dp.message(ApplicationForm.photo, F.photo)
@@ -1094,7 +1116,11 @@ async def receive_photo(message: Message, state: FSMContext):
     )
 
     await state.set_state(ApplicationForm.static)
-    await message.answer("🔢 Введи свой статик (только цифры).")
+
+    await message.answer(
+        "🟣 Фото получено!\n\n"
+        "🔢 Введи свой статик (только цифры)."
+    )
 
 
 @dp.message(ApplicationForm.photo, F.video)
@@ -1105,7 +1131,11 @@ async def receive_video(message: Message, state: FSMContext):
     )
 
     await state.set_state(ApplicationForm.static)
-    await message.answer("🔢 Введи свой статик (только цифры).")
+
+    await message.answer(
+        "🟣 Видео получено!\n\n"
+        "🔢 Введи свой статик (только цифры)."
+    )
 
 
 @dp.message(ApplicationForm.photo)
@@ -1118,37 +1148,61 @@ async def receive_static(message: Message, state: FSMContext):
     static = message.text.strip() if message.text else ""
 
     if not re.fullmatch(r"\d+", static):
-        await message.answer("Статик должен содержать только цифры.")
+        await message.answer(
+            "🟣 Статик должен содержать только цифры."
+        )
         return
 
     await state.update_data(static=static)
     await state.set_state(ApplicationForm.server)
 
-    await message.answer("🌐 Напиши название сервера.")
+    await message.answer(
+        "⬛ 🟣 GTA 5 RP\n\n"
+        "╔══════════════════╗\n"
+        "      ВЫБОР СЕРВЕРА\n"
+        "╚══════════════════╝\n\n"
+        "🌐 Выбери сервер для своей заявки:",
+        reply_markup=servers_keyboard()
+    )
 
 
-@dp.message(ApplicationForm.server)
-async def receive_server(message: Message, state: FSMContext):
+# ==================================================
+# ВЫБОР СЕРВЕРА И СОХРАНЕНИЕ ЗАЯВКИ
+# ==================================================
+
+@dp.callback_query(
+    ApplicationForm.server,
+    F.data.startswith("server:")
+)
+async def receive_server(callback: CallbackQuery, state: FSMContext):
+    server = callback.data.split(":", 1)[1]
+
+    if server not in SERVERS:
+        await callback.answer("Неизвестный сервер.", show_alert=True)
+        return
+
     enabled = await get_applications_enabled()
 
     if not enabled:
         await state.clear()
-        await message.answer(
-            "⛔ Приём заявок отключён.\n\n"
-            "Твоя незавершённая заявка отменена. Попробуй позже."
+        await callback.message.edit_text(
+            "🔴 Приём заявок временно отключён."
         )
-        return
-
-    server = message.text.strip() if message.text else ""
-
-    if not server:
-        await message.answer("Напиши название сервера.")
+        await callback.answer()
         return
 
     data = await state.get_data()
 
-    user_id = message.from_user.id
-    username = message.from_user.username
+    if not all(key in data for key in ("static", "media_type", "file_id")):
+        await state.clear()
+        await callback.message.edit_text(
+            "⚠️ Данные заявки потеряны. Начни заново через /new."
+        )
+        await callback.answer()
+        return
+
+    user_id = callback.from_user.id
+    username = callback.from_user.username
     created_at = now()
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1177,15 +1231,23 @@ async def receive_server(message: Message, state: FSMContext):
         await db.commit()
 
     await state.clear()
+    await callback.answer("Сервер выбран!")
 
-    await message.answer(
-        f"✅ Заявка №{app_id} отправлена администрации!\n\n"
-        "Ожидай решения.",
+    await callback.message.edit_text(
+        "⬛ 🟣 ЗАЯВКА СОЗДАНА\n\n"
+        f"🌐 Сервер: {server}\n"
+        f"🔢 Статик: {data['static']}\n\n"
+        f"📋 Номер заявки: №{app_id}\n"
+        "⏳ Заявка отправлена администрации."
+    )
+
+    await callback.message.answer(
+        "🟣 Возвращайся в главное меню:",
         reply_markup=get_main_keyboard(user_id)
     )
 
     caption = (
-        f"📨 НОВАЯ ЗАЯВКА №{app_id}\n\n"
+        f"🟣 НОВАЯ ЗАЯВКА №{app_id}\n\n"
         f"👤 Пользователь: {user_label(username, user_id)}\n"
         f"🔢 Статик: {data['static']}\n"
         f"🌐 Сервер: {server}\n"
@@ -1213,11 +1275,31 @@ async def receive_server(message: Message, state: FSMContext):
             pass
 
     await notify_creator(
-        f"📨 Создана новая заявка №{app_id}\n"
+        f"🟣 Создана новая заявка №{app_id}\n"
         f"Пользователь: {user_label(username, user_id)}\n"
         f"Статик: {data['static']}\n"
         f"Сервер: {server}"
     )
+
+
+@dp.callback_query(F.data == "server_cancel")
+async def cancel_server(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ApplicationForm.server.state:
+        await callback.answer("Выбор сервера уже завершён.")
+        return
+
+    await state.clear()
+
+    await callback.message.edit_text(
+        "⬛ 🟣 СОЗДАНИЕ ЗАЯВКИ ОТМЕНЕНО"
+    )
+
+    await callback.message.answer(
+        "Ты вернулся в главное меню.",
+        reply_markup=get_main_keyboard(callback.from_user.id)
+    )
+
+    await callback.answer("Заявка отменена.")
 
 
 # ==================================================
@@ -1244,17 +1326,17 @@ async def my_applications(message: Message):
         rows = await cursor.fetchall()
 
     if not rows:
-        await message.answer("У тебя пока нет заявок.")
+        await message.answer("📭 У тебя пока нет заявок.")
         return
 
-    text = "📋 Твои последние заявки:\n\n"
+    text = "⬛ 🟣 ТВОИ ПОСЛЕДНИЕ ЗАЯВКИ\n\n"
 
     for row in rows:
         text += (
-            f"Заявка №{row['id']}\n"
-            f"Статик: {row['static']}\n"
-            f"Сервер: {row['server']}\n"
-            f"Статус: {row['status']}\n"
+            f"📋 Заявка №{row['id']}\n"
+            f"🔢 Статик: {row['static']}\n"
+            f"🌐 Сервер: {row['server']}\n"
+            f"📌 Статус: {row['status']}\n"
         )
 
         if row["reason"]:
@@ -1288,7 +1370,7 @@ async def view_application(callback: CallbackQuery):
         return
 
     text = (
-        f"📋 Заявка №{row['id']}\n\n"
+        f"⬛ 🟣 ЗАЯВКА №{row['id']}\n\n"
         f"Пользователь: {user_label(row['username'], row['user_id'])}\n"
         f"Статик: {row['static']}\n"
         f"Сервер: {row['server']}\n"
@@ -1304,7 +1386,7 @@ async def view_application(callback: CallbackQuery):
 
 
 # ==================================================
-# ОДОБРЕНИЕ ЗАЯВКИ
+# ОДОБРЕНИЕ
 # ==================================================
 
 @dp.callback_query(F.data.startswith("approve:"))
@@ -1352,13 +1434,13 @@ async def approve_application(callback: CallbackQuery):
     try:
         await bot.send_message(
             row["user_id"],
-            f"✅ Твоя заявка №{app_id} одобрена администрацией!"
+            f"🟢 Твоя заявка №{app_id} одобрена администрацией!"
         )
     except TelegramAPIError:
         pass
 
     await notify_creator(
-        f"✅ Заявка №{app_id} одобрена.\n"
+        f"🟢 Заявка №{app_id} одобрена.\n"
         f"Администратор: {admin_name}\n"
         f"Пользователь: {row['user_id']}"
     )
@@ -1368,7 +1450,7 @@ async def approve_application(callback: CallbackQuery):
 
 
 # ==================================================
-# ОТКАЗ ОТ ЗАЯВКИ
+# ОТКАЗ
 # ==================================================
 
 @dp.callback_query(F.data.startswith("reject:"))
@@ -1398,7 +1480,7 @@ async def reject_application(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminForm.reason)
 
     await callback.message.answer(
-        f"Напиши причину отказа для заявки №{app_id}.\n\n"
+        f"🟣 Напиши причину отказа для заявки №{app_id}.\n\n"
         "Для отмены отправь /cancel."
     )
 
@@ -1469,7 +1551,10 @@ async def reject_reason(message: Message, state: FSMContext):
         f"Причина: {reason}"
     )
 
-    await message.answer(f"Заявка №{app_id} отклонена.")
+    await message.answer(
+        f"🟣 Заявка №{app_id} отклонена."
+    )
+
     await state.clear()
 
 
@@ -1496,7 +1581,7 @@ async def main():
     await init_db()
     await setup_commands()
 
-    print("Бот запущен!")
+    print("GTA 5 RP Promo Bot запущен!")
 
     await dp.start_polling(bot)
 
